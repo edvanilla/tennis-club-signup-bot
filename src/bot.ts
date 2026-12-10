@@ -68,7 +68,7 @@ export type Session = {
   status: string;
 };
 export type TgUser = { id: number; first_name: string; last_name?: string; username?: string };
-export type Entry = { bid: number; uid: number; name: string; kind: string | null; state: "in" | "reserve"; pos: number };
+export type Entry = { bid: number; uid: number; name: string; kind: string | null; state: "in" | "reserve"; pos: number; at: number };
 
 export const HOUR = 3_600_000;
 /** Сколько считать сверку с группой свежей при нажатиях (ушедших из группы убирает крон) */
@@ -471,6 +471,7 @@ export async function computeWeek(c: Ctx, week: string) {
       kind: r.kind,
       state: i < inCount ? "in" : "reserve",
       pos: i < inCount ? 0 : i - inCount + 1,
+      at: r.created_at,
     }));
     result.set(s.id, { session: s, entries });
   }

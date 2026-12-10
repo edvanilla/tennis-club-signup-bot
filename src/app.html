@@ -127,6 +127,17 @@
   .person { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--sep); }
   .person:first-child { border-top: 0; }
   .person .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .who-list { margin-top: 10px; border-top: 1px solid var(--sep); }
+  .who-list > summary { display: flex; justify-content: space-between; align-items: center; padding: 9px 0 3px; font-size: 13px; color: var(--hint); cursor: pointer; }
+  .who-list > summary::after { content: "Show"; color: var(--accent); font-weight: 600; }
+  .who-list[open] > summary::after { content: "Hide"; }
+  .who-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; font-size: 14px; }
+  .who-row .n { width: 16px; text-align: right; color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .who-row .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .who-row .grow.me { font-weight: 600; }
+  .who-row .t { color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .who-row .pr { margin-left: 6px; font-size: 11px; color: var(--accent); }
+  .who-div { font-size: 12px; color: var(--hint); padding: 6px 0 2px 26px; }
   .tag { font-size: 12px; color: var(--hint); }
   .res-tag { font-size: 12px; font-weight: 600; color: var(--bench); }
   .x { color: var(--hint); font-size: 20px; line-height: 1; padding: 0 4px; }
@@ -331,6 +342,32 @@
       .join("")}</div></div>`;
   }
 
+  // Кто записан, по порядку очереди и со временем записи — как список голосов в опросе.
+  // Порядок с учётом приоритета, поэтому тот, кто встал выше записавшихся раньше, помечен.
+  const openLists = new Set();
+  function whoList(s) {
+    const n = s.in.length + s.reserve.length;
+    if (!n) return "";
+    const row = (p, i) => {
+      const me = p.uid === S.me.id;
+      return `<div class="who-row"><span class="n">${i}</span>${av(p, "sm" + (me ? " me" : ""))}` +
+        `<span class="grow${me ? " me" : ""}">${me ? "You" : esc(p.name)}${p.prio ? `<span class="pr">priority</span>` : ""}</span>` +
+        `<span class="t">${esc(p.when || "just now")}</span></div>`;
+    };
+    return `<details class="who-list" data-sid="${s.id}"${openLists.has(s.id) ? " open" : ""}>
+      <summary>Signed up · ${n}</summary>
+      ${s.in.map((p, i) => row(p, i + 1)).join("")}
+      ${s.reserve.length ? `<div class="who-div">Bench</div>` + s.reserve.map((p, i) => row(p, s.in.length + i + 1)).join("") : ""}
+    </details>`;
+  }
+  // запоминаем, какие списки раскрыты, чтобы перерисовка их не сворачивала
+  document.addEventListener("toggle", (e) => {
+    const d = e.target;
+    if (!(d instanceof HTMLDetailsElement) || !d.classList.contains("who-list")) return;
+    const id = Number(d.dataset.sid);
+    d.open ? openLists.add(id) : openLists.delete(id);
+  }, true);
+
   function what(s) {
     const lvl = s.level ? `<b>${esc(s.level)}</b>` : "Session";
     return `${lvl}${s.coach ? ` with ${esc(s.coach)}` : ""}${s.location ? `<br>${esc(s.location)}` : ""}`;
@@ -365,6 +402,7 @@
       </div>
       ${s.cancelled ? "" : court(s) + bench(s)}
       <div class="foot">${note}${btn}</div>
+      ${s.cancelled ? "" : whoList(s)}
     </article>`;
   }
 

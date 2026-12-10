@@ -104,10 +104,14 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
     const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
     const person = async (e: (typeof entries)[number]) => {
       if (isAdmin && !people.has(e.uid)) people.set(e.uid, (await getUser(c, e.uid)) ?? { kind: null });
+      const t = fmtParts(e.at, c.tz);
       return {
         uid: e.uid,
         name: e.name,
         photo: await photo(e.uid),
+        // когда записался («2 Dec 14:50») и стоит ли выше тех, кто записался раньше, — из-за приоритета
+        when: `${t.day.split(" ").slice(1).join(" ")} ${t.time}`,
+        prio: e.kind !== "family" && entries.some((o) => o.kind === "family" && o.at < e.at && entries.indexOf(o) > entries.indexOf(e)),
         ...(isAdmin ? { bid: e.bid, family: people.get(e.uid)?.kind === "family" } : {}),
       };
     };
