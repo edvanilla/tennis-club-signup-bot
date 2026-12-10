@@ -674,6 +674,11 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
 }
 
 
+async function sha(t: string) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t));
+  return [...new Uint8Array(d).slice(0, 8)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
 /** Реально перерисовать списки в группе */
 async function editBoards(c: Ctx) {
   const boards = await c.db
@@ -682,7 +687,11 @@ async function editBoards(c: Ctx) {
     .all<{ id: number; chat_id: number; message_id: number; title: string; from_ms: number; to_ms: number | null }>();
   for (const b of boards.results) {
     const { text, kb } = await boardContent(c, b);
+    // неизменившиеся посты не трогаем: каждая правка тратит лимит Telegram на группу
+    const sig = await sha(text + JSON.stringify(kb));
+    if ((await getSetting(c, `board_sig_${b.id}`)) === sig) continue;
     const r = await c.tg.edit(b.chat_id, b.message_id, text, kb);
+    if (r.ok || /not modified/i.test(r.description || "")) await setSetting(c, `board_sig_${b.id}`, sig);
     if (!r.ok && /message to edit not found|chat not found/i.test(r.description || "")) {
       await c.db.prepare(`DELETE FROM boards WHERE id=?`).bind(b.id).run();
     }
@@ -1305,10 +1314,28 @@ export async function opPublish(c: Ctx, chat: number, title: string, from = Date
     for (const o of old) await c.tg.call("unpinChatMessage", { chat_id: chat, message_id: o.message_id });
     await c.tg.call("pinChatMessage", { chat_id: chat, message_id: sent.result.message_id, disable_notification: true });
   }
-  await c.db
+  // Старые посты за те же даты больше не обновляем: каждый живой пост — это лишняя правка при каждой записи,
+  // а у Telegram лимит правок в группе (около 20 в минуту), и при нескольких постах он быстро кончается.
+  // Старый пост один раз заменяем ссылкой на новый и убираем из него кнопки.
+  const stale = (
+    await c.db
+      .prepare(
+        `SELECT id, message_id FROM boards WHERE chat_id=?1
+         AND (to_ms IS NULL OR to_ms > ?2) AND (?3 IS NULL OR from_ms < ?3)`,
+      )
+      .bind(chat, from, to)
+      .all<{ id: number; message_id: number }>()
+  ).results;
+  const link = String(chat).startsWith("-100") ? `https://t.me/c/${String(chat).slice(4)}/${sent.result.message_id}` : "";
+  for (const o of stale) {
+    await c.tg.edit(chat, o.message_id, `<i>This list is out of date.</i> ${link ? `<a href="${link}">See the new one</a>` : "See the new post below"}.`);
+    await c.db.prepare(`DELETE FROM boards WHERE id=?`).bind(o.id).run();
+  }
+  const ins = await c.db
     .prepare(`INSERT INTO boards(chat_id,message_id,title,from_ms,to_ms) VALUES(?,?,?,?,?)`)
     .bind(chat, sent.result.message_id, title, from, to)
     .run();
+  await setSetting(c, `board_sig_${ins.meta.last_row_id}`, await sha(text + JSON.stringify(kb)));
   return true;
 }
 

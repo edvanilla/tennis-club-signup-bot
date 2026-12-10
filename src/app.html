@@ -186,6 +186,7 @@
   let week = null;         // выбранная неделя на вкладке Sessions
   let dropFor = null;      // id сессии, где показать «выход на корт»
   let busy = false;
+  const capTimers = {};
 
   const $root = document.getElementById("root");
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -658,7 +659,16 @@
         if (!val("o-date")) { toast("Pick a date for the session."); break; }
         await act("admin/add", { date: val("o-date"), time: val("o-time"), level: val("o-level"), coach: val("o-coach"), location: val("o-loc"), capacity: Number(val("o-cap")) || S.club.defaultCap });
         break;
-      case "a-cap": if (Number(d.cap) >= 1) await act("admin/cap", { sid: Number(d.sid), cap: Number(d.cap) }, { quiet: true }); break;
+      case "a-cap": {
+        // число мест меняется сразу, а на сервер уходит одно итоговое значение после паузы в нажатиях
+        const sid = Number(d.sid), cap = Number(d.cap), s = S.sessions.find((x) => x.id === sid);
+        if (cap < 1 || !s) break;
+        s.capacity = cap; render();
+        clearTimeout(capTimers[sid]);
+        const send = () => (busy ? (capTimers[sid] = setTimeout(send, 300)) : act("admin/cap", { sid, cap }, { quiet: true }));
+        capTimers[sid] = setTimeout(send, 700);
+        break;
+      }
       case "a-rm": if (await confirmBox(`Remove ${d.name} from this session? They'll get a message.`)) await act("admin/remove", { bid: Number(d.bid) }); break;
       case "a-edit": {
         const r = await editSheet(Number(d.sid));
