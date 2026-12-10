@@ -533,21 +533,13 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
   for (const s of all) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
 
-  const head = [
-    `${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}<b>${esc(board.title || c.cfg.postTitle)}</b>`,
-    `Tap a session below to sign up. ${perWeekText(c)}${cap(c.cfg.prioPlural)} first.`,
-    "",
-  ];
-  // Сессии группируются по неделям: заголовок недели и цитата со списком
-  const blocks: { week: string; lines: string[]; button?: Keyboard[number] }[] = [];
+  const head = [`${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}<b>${esc(board.title || c.cfg.postTitle)}</b>`, ""];
+  // Каждая сессия — сворачиваемая цитата: первая строка — день, время, уровень и места,
+  // по нажатию раскрываются тренер, корт и кто играет. Сессии сгруппированы по неделям.
+  const blocks: { week: string; text: string; button?: Keyboard[number][number] }[] = [];
   const pastLines: string[] = [];
-  const when = (s: Session) => {
-    const p = fmtParts(s.starts_at, c.tz);
-    return `${p.day.split(" ").slice(0, 2).join(" ")} · ${p.time}`;
-  };
-  // занятые места кружками: ●●○○ (при большой вместимости — числом)
-  const spots = (n: number, capn: number) =>
-    capn <= 8 ? "●".repeat(Math.min(n, capn)) + "○".repeat(Math.max(capn - n, 0)) : `${n}/${capn}`;
+  const day = (s: Session) => fmtParts(s.starts_at, c.tz).day.split(" ").slice(0, 2).join(" ");
+  const time = (s: Session) => fmtParts(s.starts_at, c.tz).time;
 
   for (const s of all) {
     const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
@@ -562,13 +554,16 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       );
       continue;
     }
-    const details = [shortLevel(s.level) || "Session", s.coach, s.location?.split(",")[0]].filter(Boolean).map((t) => esc(String(t))).join(" · ");
+    const lvl = shortLevel(s.level) || "Session";
+    const where = [s.coach, s.location].filter(Boolean).map((t) => esc(String(t))).join(" · ");
     if (s.status === "cancelled") {
-      blocks.push({ week: s.week, lines: [`<s>${esc(when(s))}</s> · cancelled`, `<s>${details}</s>`] });
+      blocks.push({ week: s.week, text: `<blockquote><s><b>${esc(day(s))}</b> ${time(s)} ${esc(lvl)}</s> · cancelled</blockquote>` });
       continue;
     }
-    const count = `${ins.length}/${s.capacity}` + (res.length ? ` +${res.length}` : "");
-    const lines = [`<b>${esc(when(s))}</b>   ${spots(ins.length, s.capacity)}${res.length ? `  +${res.length}` : ""}`, details];
+    const full = ins.length >= s.capacity;
+    const count = full ? `full${res.length ? ` +${res.length}` : ""}` : `${ins.length}/${s.capacity}`;
+    const lines = [`<b>${esc(day(s))}</b> ${time(s)} ${esc(lvl)} · <b>${count}</b>`];
+    if (where) lines.push(where);
     // POST_NAMES: full — имя и фамилия со ссылкой на профиль, short — «Anna K.», none — только счётчик
     const nm = (e: Entry) => {
       if (c.cfg.postNames === "short") {
@@ -578,54 +573,57 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
     };
     if (c.cfg.postNames !== "none") {
-      if (ins.length) lines.push(ins.map(nm).join(", "));
+      lines.push(ins.length ? ins.map(nm).join(", ") : "<i>No one yet</i>");
       if (res.length) lines.push(`<i>Bench: ${res.map(nm).join(", ")}</i>`);
     }
-    const lvl = shortLevel(s.level);
     blocks.push({
       week: s.week,
-      lines,
-      button: [{ text: `${ins.length >= s.capacity ? c.cfg.iconFull : c.cfg.iconOpen} ${fmtButton(s.starts_at, c.tz)}${lvl ? " · " + lvl : ""} · ${count}`, callback_data: `b:${s.id}` }],
+      text: `<blockquote expandable>${lines.join("\n")}</blockquote>`,
+      button: { text: `${full ? c.cfg.iconFull : c.cfg.iconOpen} ${day(s)} · ${count}`, callback_data: `b:${s.id}` },
     });
   }
   if (pastLines.length) {
-    // сворачиваемая цитата: в группе видна одна строка, по нажатию раскрывается
     const shown = pastLines.slice(-20);
     head.push(`<blockquote expandable>✔️ Past sessions (${pastLines.length})\n${shown.join("\n")}</blockquote>`, "");
   }
 
   // Telegram ограничивает текст 4096 символами (после разбора разметки).
-  // Режем только целыми сессиями и закрываем цитату недели, чтобы не разорвать HTML; остальное — в приложении.
+  // Режем только целыми сессиями, чтобы не разорвать HTML; остальное — в приложении.
   const LIMIT = 3900;
   const visible = (t: string) => t.replace(/<[^>]+>/g, "").replace(/&(amp|lt|gt|quot|#39);/g, "_").length;
   const lines = [...head];
   const kb: Keyboard = [];
   let used = visible(head.join("\n"));
   let hidden = 0;
-  let openWeek: string | null = null;
-  let body: string[] = []; // сессии текущей недели
-  const closeWeek = () => {
-    if (openWeek === null) return;
-    lines.push(`<b>${esc(weekLabel(openWeek))}</b>`, `<blockquote>${body.join("\n\n")}</blockquote>`, "");
-    openWeek = null;
-    body = [];
+  let curWeek: string | null = null;
+  let row: Keyboard[number] = [];
+  const flushRow = () => {
+    if (row.length) kb.push(row);
+    row = [];
   };
+  let buttons = 0;
   for (const bl of blocks) {
-    const text = bl.lines.join("\n");
-    const len = visible(text) + 2 + (bl.week !== openWeek ? visible(weekLabel(bl.week)) + 3 : 0);
-    if (hidden || used + len > LIMIT || kb.length >= 90) {
+    const newWeek = bl.week !== curWeek;
+    const len = visible(bl.text) + 1 + (newWeek ? visible(weekLabel(bl.week)) + 2 : 0);
+    if (hidden || used + len > LIMIT || buttons >= 90) {
       hidden++;
       continue;
     }
-    if (bl.week !== openWeek) {
-      closeWeek();
-      openWeek = bl.week;
+    if (newWeek) {
+      if (curWeek !== null) lines.push("");
+      lines.push(`<b>${esc(weekLabel(bl.week))}</b>`);
+      flushRow(); // кнопки: одна неделя — один ряд (по три в ряд)
+      curWeek = bl.week;
     }
     used += len;
-    body.push(text);
-    if (bl.button) kb.push(bl.button);
+    lines.push(bl.text);
+    if (bl.button) {
+      if (row.length >= 3) flushRow();
+      row.push(bl.button);
+      buttons++;
+    }
   }
-  closeWeek();
+  flushRow();
   if (hidden) lines.push(`<i>…and ${hidden} more session${hidden > 1 ? "s" : ""} — see them in the app.</i>`);
   if (!all.length) lines.push("No sessions yet.");
   kb.push([
