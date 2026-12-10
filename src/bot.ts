@@ -46,6 +46,7 @@ export interface Env {
   POST_NAMES?: string;
   POST_TITLE?: string;
   POST_DELETE_COMMAND?: string;
+  PIN_POST?: string;
   DEFAULT_WEEKS?: string;
   BUTTON_OPEN_ICON?: string;
   BUTTON_FULL_ICON?: string;
@@ -66,7 +67,7 @@ export type Session = {
   status: string;
 };
 export type TgUser = { id: number; first_name: string; last_name?: string; username?: string };
-export type Entry = { bid: number; uid: number; name: string; state: "in" | "reserve"; pos: number };
+export type Entry = { bid: number; uid: number; name: string; kind: string | null; state: "in" | "reserve"; pos: number };
 
 export const HOUR = 3_600_000;
 
@@ -128,6 +129,7 @@ export function readConfig(env: Env) {
     postNames: (["full", "short", "none"].includes(String(env.POST_NAMES)) ? env.POST_NAMES : "full") as "full" | "short" | "none",
     postTitle: env.POST_TITLE || "Sessions sign-up",
     postDeleteCommand: flag(env.POST_DELETE_COMMAND, true),
+    pinPost: flag(env.PIN_POST, true),
     defaultWeeks: num(env.DEFAULT_WEEKS, 4, 1),
     iconOpen: env.BUTTON_OPEN_ICON ?? "🎾",
     iconFull: env.BUTTON_FULL_ICON ?? "⏳",
@@ -409,6 +411,7 @@ export async function computeWeek(c: Ctx, week: string) {
       bid: r.bid,
       uid: r.uid,
       name: r.name,
+      kind: r.kind,
       state: i < inCount ? "in" : "reserve",
       pos: i < inCount ? 0 : i - inCount + 1,
     }));
@@ -755,13 +758,18 @@ export async function doMove(c: Ctx, uid: number, bid: number, targetSid: number
  * Ответ на нажатие в группе. По возможности — эфемерным сообщением (его видит только нажавший,
  * с кнопками «Отменить» и т. п.). Если Telegram его не принял — обычное всплывающее окно.
  */
+const plainText = (html: string) => html.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const clip = (t: string) => (t.length > 200 ? t.slice(0, 197) + "…" : t);
+
 async function groupReply(c: Ctx, cb: any, text: string, kb?: Keyboard, toast?: string) {
+  const short = clip(plainText(text));
   if (c.env.EPHEMERAL_REPLIES !== "0") {
     const r = await c.tg.send(cb.message.chat.id, text, kb, { ephemeral_message_parameters: { callback_query_id: cb.id } });
-    if (r.ok) return c.tg.answer(cb.id, toast ? { text: toast } : {});
+    // Ответ «видно только вам» показывают не все клиенты (например, Telegram Web его не рисует),
+    // поэтому суть дублируем всплывающей подсказкой — её видно везде.
+    if (r.ok) return c.tg.answer(cb.id, toast === "" ? {} : { text: toast || short });
   }
-  const plain = text.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-  return c.tg.answer(cb.id, { text: plain.length > 200 ? plain.slice(0, 197) + "…" : plain, alert: true });
+  return c.tg.answer(cb.id, { text: short, alert: true });
 }
 
 async function appButton(c: Ctx) {
@@ -789,9 +797,14 @@ async function onGroupTap(c: Ctx, cb: any, sid: number) {
     // уже записан — показать статус и кнопки
     const st = await statusOf(c, sid, u.id);
     if (!st) return c.tg.answer(cb.id);
-    return groupReply(c, cb, statusText(c, s, st.entry, true), [
-      [{ text: "✖ Cancel", callback_data: `gc:${st.entry.bid}` }, await appButton(c)],
-    ]);
+    const status = statusText(c, s, st.entry, true);
+    return groupReply(
+      c,
+      cb,
+      status,
+      [[{ text: "✖ Cancel", callback_data: `gc:${st.entry.bid}` }, await appButton(c)]],
+      clip(`${plainText(status)}\nTo cancel, use Open app under this post.`),
+    );
   }
   if (other) {
     return groupReply(
@@ -799,6 +812,7 @@ async function onGroupTap(c: Ctx, cb: any, sid: number) {
       cb,
       moveOfferText(c, other, s),
       [[{ text: `↔ Move to ${dayOf(c, s)}`, callback_data: `gm:${other.bid}:${sid}` }, { text: `Keep ${dayOf(c, other)}`, callback_data: "gx" }]],
+      clip(`${plainText(moveOfferText(c, other, s))}\nTo move, use Open app under this post.`),
     );
   }
 
@@ -824,7 +838,7 @@ async function onGroupAction(c: Ctx, cb: any, data: string) {
     if (!own) return c.tg.answer(cb.id, { text: "That sign-up is no longer active.", alert: true });
     return groupReply(c, cb, `Cancel your sign-up for <b>${esc(describe(c, own.s))}</b>?`, [
       [{ text: "Yes, cancel", callback_data: `gcy:${a}` }, { text: "No, keep it", callback_data: "gx" }],
-    ]);
+    ], "");
   }
   if (cmd === "gcy") {
     const r = await opCancel(c, u.id, Number(a));
@@ -1200,6 +1214,13 @@ export async function opPublish(c: Ctx, chat: number, title: string, from = Date
   const { text, kb } = await boardContent(c, { title, from_ms: from, to_ms: to });
   const sent = await c.tg.send(chat, text, kb);
   if (!sent.ok || !sent.result) return false;
+  if (c.cfg.pinPost) {
+    // Закрепляем новый пост без уведомления и снимаем закреп со своих старых постов.
+    // Нужны права админа «закреплять сообщения»; без них Telegram откажет — это не ошибка, пост просто не закрепится.
+    const old = (await c.db.prepare(`SELECT message_id FROM boards WHERE chat_id=? ORDER BY id DESC LIMIT 5`).bind(chat).all<{ message_id: number }>()).results;
+    for (const o of old) await c.tg.call("unpinChatMessage", { chat_id: chat, message_id: o.message_id });
+    await c.tg.call("pinChatMessage", { chat_id: chat, message_id: sent.result.message_id, disable_notification: true });
+  }
   await c.db
     .prepare(`INSERT INTO boards(chat_id,message_id,title,from_ms,to_ms) VALUES(?,?,?,?,?)`)
     .bind(chat, sent.result.message_id, title, from, to)

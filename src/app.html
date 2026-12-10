@@ -40,7 +40,7 @@
   textarea { font-size: 13px; line-height: 1.5; min-height: 100px; resize: vertical; }
 
   /* ── шапка: вкладки и недели ── */
-  .top { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 10px 14px 6px; }
+  .top { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: calc(10px + var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px) + var(--fs-pad, 0px)) 14px 6px; }
   .tabs { display: flex; gap: 18px; align-items: baseline; }
   .tab { font-family: var(--board); font-weight: 700; font-size: 22px; letter-spacing: .01em; color: var(--hint); padding: 2px 0 4px; border-bottom: 2px solid transparent; }
   .tab.on { color: var(--text); border-color: var(--text); }
@@ -158,6 +158,14 @@
   const initData = (tg && tg.initData) || new URLSearchParams(location.hash.slice(1)).get("tgWebAppData") || "";
   if (tg) {
     tg.ready(); tg.expand();
+    // Во весь экран Telegram рисует свои кнопки поверх страницы. Обычно он сообщает отступ сам
+    // (--tg-content-safe-area-inset-top), но не все клиенты это делают — тогда отступаем сами.
+    const fsPad = () => {
+      const told = (tg.contentSafeAreaInset && tg.contentSafeAreaInset.top) || (tg.safeAreaInset && tg.safeAreaInset.top);
+      document.documentElement.style.setProperty("--fs-pad", tg.isFullscreen && !told ? "46px" : "0px");
+    };
+    fsPad();
+    try { ["fullscreenChanged", "safeAreaChanged", "contentSafeAreaChanged"].forEach((e) => tg.onEvent(e, fsPad)); } catch (e) {}
     try { tg.setHeaderColor("secondary_bg_color"); tg.setBackgroundColor("secondary_bg_color"); } catch (e) {}
   }
   const isDark = () => (tg && tg.colorScheme === "dark") || document.documentElement.dataset.theme === "dark";
@@ -173,6 +181,7 @@
   const haptic = (t) => { try { tg && tg.HapticFeedback.notificationOccurred(t); } catch (e) {} };
   const confirmBox = (msg) => new Promise((res) => (tg && tg.showConfirm ? tg.showConfirm(msg, res) : res(confirm(msg))));
   const first = (n) => String(n || "").split(/\s+/)[0];
+  const bumpText = () => `The session is full, but ${S.club.prioPlural || "priority members"} come first: you'll take the spot of the latest ${S.club.other || "other"} sign-up, who moves to the bench.`;
 
   let toastTimer;
   function toast(msg) {
@@ -281,6 +290,7 @@
   // ───────── карточка сессии ─────────
   function sessionCard(s, mw) {
     const full = s.in.length >= s.capacity;
+    const bench = full && !s.wouldPlay; // с учётом приоритета: полная сессия, но вы вытесните кого-то — это не скамейка
     const left = s.capacity - s.in.length;
     const other = mw[s.week] && !s.mine ? mw[s.week] : null;
 
@@ -295,8 +305,8 @@
 
       if (!S.me.member) btn = "";
       else if (s.mine) btn = `<button class="btn bad" data-a="cancel" data-bid="${s.mine.bid}" data-what="${esc(s.day + " at " + s.time)}">${s.mine.state === "in" ? "Cancel" : "Leave bench"}</button>`;
-      else if (other) btn = `<button class="btn quiet" data-a="move" data-bid="${other.mine.bid}" data-sid="${s.id}" data-full="${full ? 1 : ""}" data-from="${esc(other.day + " at " + other.time)}">Move here</button>`;
-      else btn = `<button class="btn${full ? " quiet" : ""}" data-a="signup" data-sid="${s.id}">${full ? "Join bench" : "Sign up"}</button>`;
+      else if (other) btn = `<button class="btn quiet" data-a="move" data-bid="${other.mine.bid}" data-sid="${s.id}" data-full="${bench ? 1 : ""}" data-bumps="${s.bumps ? 1 : ""}" data-from="${esc(other.day + " at " + other.time)}">Move here</button>`;
+      else btn = `<button class="btn${bench ? " quiet" : ""}" data-a="signup" data-sid="${s.id}">${bench ? "Join bench" : "Sign up"}</button>`;
     }
 
     return `<article class="card ${s.cancelled || s.past ? "dim" : ""}" id="s${s.id}">
@@ -457,7 +467,7 @@
         const form = {};
         bg.querySelectorAll("input,select,textarea").forEach((i) => (form[i.id] = i.value));
         bg.remove();
-        res(b && b.dataset.v ? { v: b.dataset.v, form, full: b.dataset.full } : null);
+        res(b && b.dataset.v ? { v: b.dataset.v, form, full: b.dataset.full, bumps: b.dataset.bumps } : null);
       });
       document.body.appendChild(bg);
     });
@@ -472,11 +482,11 @@
     const targets = S.sessions.filter((s) => !s.past && !s.cancelled && s.id !== fromId && !s.mine && (s.week === from.week || !mw[s.week]));
     let wk = "";
     const rows = targets.map((t) => {
-      const full = t.in.length >= t.capacity;
+      const full = t.in.length >= t.capacity && !t.wouldPlay;
       const head = t.week !== wk ? `<div class="h2" style="margin:14px 2px 6px;font-size:17px">${esc(weekName(t.week))}</div>` : "";
       wk = t.week;
-      return head + `<button class="pick" data-v="${t.id}" data-full="${full ? 1 : ""}"><span><b>${esc(t.day)}, ${esc(t.time)}</b><span class="tag">${esc([t.level, t.coach && "with " + t.coach].filter(Boolean).join(" "))}</span></span>` +
-        `<span class="side-n" style="color:${full ? "var(--bench)" : "var(--accent)"}">${full ? "Bench only" : `${t.capacity - t.in.length} left`}</span></button>`;
+      return head + `<button class="pick" data-v="${t.id}" data-full="${full ? 1 : ""}" data-bumps="${t.bumps ? 1 : ""}"><span><b>${esc(t.day)}, ${esc(t.time)}</b><span class="tag">${esc([t.level, t.coach && "with " + t.coach].filter(Boolean).join(" "))}</span></span>` +
+        `<span class="side-n" style="color:${full ? "var(--bench)" : "var(--accent)"}">${full ? "Bench only" : t.bumps ? "Priority spot" : `${t.capacity - t.in.length} left`}</span></button>`;
     }).join("");
     return sheet(`<h3>Move ${esc(from.day)}, ${esc(from.time)}</h3><p>You can switch within this week, or to a week where you still have room.</p>` +
       (rows || `<p>There are no other sessions you can move to right now.</p>`) + `<button class="btn quiet wide" style="width:100%;margin-top:6px" data-v="">Keep my session</button>`);
@@ -535,6 +545,7 @@
         const pick = await movePicker(Number(d.sid));
         if (!pick) break;
         if (pick.full && !(await confirmBox("That session is full, so you'll go on the bench and give up your current spot. Move anyway?"))) break;
+        if (!pick.full && pick.bumps && !(await confirmBox(bumpText()))) break;
         const r = await act("move", { bid: Number(d.bid), sid: Number(pick.v) }, { quiet: true });
         if (r && r.ok) toast(landed(Number(pick.v))); else if (r) toast(r.msg);
         break;
@@ -542,7 +553,9 @@
       case "move": {
         if (!(await confirmBox(d.full
           ? `This session is full, so you'll go on the bench and give up your spot on ${d.from}. Move anyway?`
-          : `Move your sign-up from ${d.from} to this session?`))) break;
+          : d.bumps
+            ? `${bumpText()} Move your sign-up from ${d.from}?`
+            : `Move your sign-up from ${d.from} to this session?`))) break;
         const r = await act("move", { bid: Number(d.bid), sid: Number(d.sid) }, { quiet: true });
         if (r && r.ok) toast(landed(Number(d.sid))); else if (r) toast(r.msg);
         break;

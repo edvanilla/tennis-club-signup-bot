@@ -110,6 +110,15 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
       };
     };
     const mine = entries.find((e) => e.uid === uid);
+    // Попадёт ли этот человек в состав, если запишется сейчас: есть свободное место,
+    // или (до фиксации состава) он из приоритетной группы, а в составе есть кто-то из второй.
+    const inList = entries.filter((e) => e.state === "in");
+    const locked = s.starts_at - now <= c.lock;
+    const wouldPlay =
+      !mine &&
+      (inList.length < s.capacity ||
+        (!locked && me?.kind !== "family" && inList.some((e) => e.kind === "family" && e.uid !== uid)));
+    const bumps = !mine && inList.length >= s.capacity && wouldPlay;
     const p = fmtParts(s.starts_at, c.tz);
     out.push({
       id: s.id,
@@ -124,10 +133,12 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
       capacity: s.capacity,
       cancelled: s.status === "cancelled",
       past: s.starts_at <= now,
-      locked: s.starts_at - now <= c.lock,
+      locked,
       in: await Promise.all(entries.filter((e) => e.state === "in").map(person)),
       reserve: await Promise.all(entries.filter((e) => e.state === "reserve").map(person)),
       mine: mine ? { bid: mine.bid, state: mine.state, pos: mine.pos } : null,
+      wouldPlay,
+      bumps,
     });
   }
 
