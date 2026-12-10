@@ -31,7 +31,7 @@ import {
   opCancelSession,
   opRemove,
   opPublish,
-  monthRange,
+  monthRange, monthTitle,
   SYNC_FRESH,
   opExport,
   opEditSession,
@@ -334,7 +334,7 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
       const gid = await groupId(c);
       if (!gid) return reply(false, "The bot doesn't know the club group yet: send /post once in the group, or set GROUP_ID.");
       const mr = await monthRange(c, body.month ? String(body.month) : undefined);
-      const ok = await opPublish(c, gid, `${String(body.title || c.cfg.postTitle)} · ${mr.name}`, mr.from, mr.to);
+      const ok = await opPublish(c, gid, monthTitle(String(body.title || c.cfg.postTitle), mr.name), mr.from, mr.to);
       return reply(ok, ok ? "Posted in the group. Pin the message there." : "Couldn't post — is the bot still in the group?");
     }
     case "export": {
