@@ -10,7 +10,7 @@
 
 import { TG, esc, type Keyboard } from "./tg";
 import { handleApi, APP_PATH } from "./api";
-import { fmt, fmtShort, fmtButton, weekKey, parseLocal, dayStart, weekdayTime, WEEKDAYS, localHour, localDate, atLocal } from "./time";
+import { fmt, fmtShort, fmtButton, fmtParts, weekKey, parseLocal, dayStart, weekdayTime, WEEKDAYS, localHour, localDate, atLocal } from "./time";
 
 export interface Env {
   DB: D1Database;
@@ -81,8 +81,20 @@ export const perWeekText = (c: Ctx) =>
 export const priorityNote = (c: Ctx) =>
   `${perWeekText(c)}When a session is full, ${c.cfg.prioPlural} go first, then whoever signed up earlier.`;
 export const notMember = (c: Ctx) => `Sorry, sign-up is only for members of the ${c.cfg.club} group.`;
+/** «14 – 20 Dec» или «28 Dec – 3 Jan» по ключу недели (локальная дата её первого дня) */
+export function weekLabel(week: string) {
+  const [y, m, d] = week.split("-").map(Number);
+  const a = new Date(Date.UTC(y, m - 1, d));
+  const b = new Date(Date.UTC(y, m - 1, d + 6));
+  const mon = (x: Date) => x.toLocaleString("en-GB", { month: "short", timeZone: "UTC" });
+  return a.getUTCMonth() === b.getUTCMonth()
+    ? `${a.getUTCDate()} – ${b.getUTCDate()} ${mon(b)}`
+    : `${a.getUTCDate()} ${mon(a)} – ${b.getUTCDate()} ${mon(b)}`;
+}
+
+export const hoursText = (h: number) => (h === 1 ? "1 hour" : `${h} hours`);
 const lockNote = (c: Ctx) =>
-  c.lock ? `The line-up is fixed ${c.lock / HOUR}h before the start; after that, free spots go to the reserve list in order.` : "";
+  c.lock ? `The line-up is fixed ${hoursText(c.lock / HOUR)} before the start; after that, free spots go to the reserve list in order.` : "";
 
 export const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
@@ -149,7 +161,7 @@ export class Ctx {
     this.tg = new TG(env.BOT_TOKEN, env.TG_API || "https://api.telegram.org");
     this.tz = env.TIMEZONE || "UTC";
     this.cutoff = (Number(env.CANCEL_CUTOFF_HOURS ?? 0) || 0) * HOUR;
-    this.lock = (Number(env.LOCK_HOURS ?? 12) || 0) * HOUR;
+    this.lock = (Number(env.LOCK_HOURS ?? 1) || 0) * HOUR;
     this.admins = new Set(
       String(env.ADMIN_IDS || "")
         .split(",")
@@ -508,12 +520,20 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   for (const s of all) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
 
   const head = [
-    `<b>${esc(board.title || c.cfg.postTitle)}</b>`,
-    `<i>Tap a session to sign up. ${perWeekText(c)}${cap(c.cfg.prioPlural)} have priority${c.lock ? `; the line-up is fixed ${c.lock / HOUR} hours before the start` : ""}.</i>`,
+    `${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}<b>${esc(board.title || c.cfg.postTitle)}</b>`,
+    `Tap a session below to sign up. ${perWeekText(c)}${cap(c.cfg.prioPlural)} first.`,
     "",
   ];
-  const blocks: { lines: string[]; button?: Keyboard[number] }[] = [];
+  // Сессии группируются по неделям: заголовок недели и цитата со списком
+  const blocks: { week: string; lines: string[]; button?: Keyboard[number] }[] = [];
   const pastLines: string[] = [];
+  const when = (s: Session) => {
+    const p = fmtParts(s.starts_at, c.tz);
+    return `${p.day.split(" ").slice(0, 2).join(" ")} · ${p.time}`;
+  };
+  // занятые места кружками: ●●○○ (при большой вместимости — числом)
+  const spots = (n: number, capn: number) =>
+    capn <= 8 ? "●".repeat(Math.min(n, capn)) + "○".repeat(Math.max(capn - n, 0)) : `${n}/${capn}`;
 
   for (const s of all) {
     const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
@@ -528,15 +548,13 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       );
       continue;
     }
+    const details = [shortLevel(s.level) || "Session", s.coach, s.location?.split(",")[0]].filter(Boolean).map((t) => esc(String(t))).join(" · ");
     if (s.status === "cancelled") {
-      blocks.push({ lines: [`<s>${esc(whenOf(c, s))} — ${esc(whatOf(s))}</s> cancelled`, ""] });
+      blocks.push({ week: s.week, lines: [`<s>${esc(when(s))}</s> · cancelled`, `<s>${details}</s>`] });
       continue;
     }
     const count = `${ins.length}/${s.capacity}` + (res.length ? ` +${res.length}` : "");
-    const place = s.location?.split(",")[0];
-    const lines = [
-      `<b>${esc(whenOf(c, s))}</b> · <b>${ins.length}/${s.capacity}</b> · ${esc(shortLevel(s.level) || "Session")}${s.coach ? ` with ${esc(s.coach)}` : ""}${place ? `, ${esc(place)}` : ""}`,
-    ];
+    const lines = [`<b>${esc(when(s))}</b>   ${spots(ins.length, s.capacity)}${res.length ? `  +${res.length}` : ""}`, details];
     // POST_NAMES: full — имя и фамилия со ссылкой на профиль, short — «Anna K.», none — только счётчик
     const nm = (e: Entry) => {
       if (c.cfg.postNames === "short") {
@@ -547,11 +565,11 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     };
     if (c.cfg.postNames !== "none") {
       if (ins.length) lines.push(ins.map(nm).join(", "));
-      if (res.length) lines.push(`<i>bench: ${res.map(nm).join(", ")}</i>`);
+      if (res.length) lines.push(`<i>Bench: ${res.map(nm).join(", ")}</i>`);
     }
-    lines.push("");
     const lvl = shortLevel(s.level);
     blocks.push({
+      week: s.week,
       lines,
       button: [{ text: `${ins.length >= s.capacity ? c.cfg.iconFull : c.cfg.iconOpen} ${fmtButton(s.starts_at, c.tz)}${lvl ? " · " + lvl : ""} · ${count}`, callback_data: `b:${s.id}` }],
     });
@@ -563,23 +581,37 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   }
 
   // Telegram ограничивает текст 4096 символами (после разбора разметки).
-  // Режем только целыми сессиями, чтобы не разорвать HTML; остальное — в приложении.
+  // Режем только целыми сессиями и закрываем цитату недели, чтобы не разорвать HTML; остальное — в приложении.
   const LIMIT = 3900;
   const visible = (t: string) => t.replace(/<[^>]+>/g, "").replace(/&(amp|lt|gt|quot|#39);/g, "_").length;
   const lines = [...head];
   const kb: Keyboard = [];
   let used = visible(head.join("\n"));
   let hidden = 0;
+  let openWeek: string | null = null;
+  let body: string[] = []; // сессии текущей недели
+  const closeWeek = () => {
+    if (openWeek === null) return;
+    lines.push(`<b>${esc(weekLabel(openWeek))}</b>`, `<blockquote>${body.join("\n\n")}</blockquote>`, "");
+    openWeek = null;
+    body = [];
+  };
   for (const bl of blocks) {
-    const len = visible(bl.lines.join("\n")) + 1;
+    const text = bl.lines.join("\n");
+    const len = visible(text) + 2 + (bl.week !== openWeek ? visible(weekLabel(bl.week)) + 3 : 0);
     if (hidden || used + len > LIMIT || kb.length >= 90) {
       hidden++;
       continue;
     }
+    if (bl.week !== openWeek) {
+      closeWeek();
+      openWeek = bl.week;
+    }
     used += len;
-    lines.push(...bl.lines);
+    body.push(text);
     if (bl.button) kb.push(bl.button);
   }
+  closeWeek();
   if (hidden) lines.push(`<i>…and ${hidden} more session${hidden > 1 ? "s" : ""} — see them in the app.</i>`);
   if (!all.length) lines.push("No sessions yet.");
   kb.push([
@@ -1257,7 +1289,7 @@ const helpUser = (c: Ctx) => `🎾 <b>${esc(c.cfg.club)} sign-ups</b>
 Tap a session in the club group, or open the app.
 
 • ${c.cfg.maxPerWeek ? `${perWeekText(c).trim().replace(/\.$/, "")}, up to ${c.defaultCap} players.` : `Up to ${c.defaultCap} players per session.`}
-• When a session is full, ${esc(c.cfg.prioPlural)} go first, then whoever signed up earlier. Everyone else waits on the bench and moves in automatically if a spot opens.${c.lock ? `\n• The line-up is fixed ${c.lock / HOUR} hours before the start.` : ""}
+• When a session is full, ${esc(c.cfg.prioPlural)} go first, then whoever signed up earlier. Everyone else waits on the bench and moves in automatically if a spot opens.${c.lock ? `\n• The line-up is fixed ${hoursText(c.lock / HOUR)} before the start.` : ""}
 • I'll message you if you move on or off the court, if your session changes, and before it starts.
 
 /my — your sessions: cancel or move`;

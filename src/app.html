@@ -328,7 +328,7 @@
     let html = `<div class="wrap">`;
     if (!S.me.member) html += `<div class="banner">Sign-up is open to members of the ${esc(S.club.name)} group.</div>`;
     html += list.map((s) => sessionCard(s, mw)).join("");
-    html += `<p class="hint">${esc(S.rules.priority)}${S.rules.lockHours ? ` The line-up is fixed ${S.rules.lockHours} hours before the start.` : ""}</p></div>`;
+    html += `<p class="hint">${esc(S.rules.priority)}${S.rules.lockHours ? ` The line-up is fixed ${S.rules.lockHours === 1 ? "1 hour" : S.rules.lockHours + " hours"} before the start.` : ""}</p></div>`;
     return html;
   }
 
