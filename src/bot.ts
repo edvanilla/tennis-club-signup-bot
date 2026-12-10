@@ -49,6 +49,7 @@ export interface Env {
   POST_DELETE_COMMAND?: string;
   PIN_POST?: string;
   RICH_POST?: string;
+  TAP_CARD?: string;
   DEFAULT_WEEKS?: string;
   BUTTON_OPEN_ICON?: string;
   BUTTON_FULL_ICON?: string;
@@ -183,6 +184,7 @@ export function readConfig(env: Env) {
     postDeleteCommand: flag(env.POST_DELETE_COMMAND, true),
     pinPost: flag(env.PIN_POST, true),
     richPost: flag(env.RICH_POST, true),
+    tapCard: flag(env.TAP_CARD, true),
     defaultWeeks: num(env.DEFAULT_WEEKS, 4, 1),
     iconOpen: env.BUTTON_OPEN_ICON ?? "🎾",
     iconFull: env.BUTTON_FULL_ICON ?? "⏳",
@@ -612,12 +614,12 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     }
     if (s.week !== richWeek) {
       // строка-разделитель недели в таблице
-      richRows.push(`<tr><td colspan="4"><b>${esc(weekLabel(s.week))}</b></td></tr>`);
+      richRows.push(`<p><b>${esc(weekLabel(s.week))}</b></p>`);
       richWeek = s.week;
     }
     if (s.status === "cancelled") {
       blocks.push({ week: s.week, text: `<blockquote><s><b>${esc(date(s))}</b> ${time(s)}</s> · cancelled</blockquote>` });
-      richRows.push(`<tr><td><s>${esc(date(s))}</s></td><td><s>${time(s)}</s></td><td><i>cancelled</i></td><td></td></tr>`);
+      richRows.push(`<li><s>${esc(day(s))}, ${time(s)}</s> · <i>cancelled</i></li>`);
       continue;
     }
     const full = ins.length >= s.capacity;
@@ -632,10 +634,8 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       }
       return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
     };
-    richRows.push(
-      `<tr><td><b>${esc(date(s))}</b></td><td>${time(s)}</td><td>${desc || "Session"}</td><td align="right"><b>${count}</b></td></tr>`,
-    );
-    if (c.cfg.postNames !== "none" && entries.length) {
+    richRows.push(`<li><b>${esc(day(s))}</b>, ${time(s)} · ${desc || "Session"} — <b>${count}</b></li>`);
+    if (!c.cfg.tapCard && c.cfg.postNames !== "none" && entries.length) {
       // как список голосов в опросе: по порядку очереди, со временем записи и тегом второй группы
       const li = (e: Entry) => {
         const t = fmtParts(e.at, c.tz);
@@ -708,13 +708,17 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   // rich message: таблица сессий, ниже — кто записался. Лимиты Telegram: 32 768 символов и 500 блоков;
   // если не помещается — пост остаётся обычным текстом.
   const title = `${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}${esc(board.title || c.cfg.postTitle)}`;
+  // недели — подзаголовки, сессии — строки списка; кто записан — в карточке по нажатию на сессию
+  const weeksHtml = richRows
+    .join("")
+    .replace(/(<li>.*?<\/li>)+/g, (m) => `<ul>${m}</ul>`);
   const rich =
     `<h3>${title}</h3>` +
     (richRows.length
-      ? `<table bordered striped compact><tr><th>Date</th><th>Time</th><th>Session</th><th>Spots</th></tr>${richRows.join("")}</table>`
+      ? (c.cfg.tapCard ? `<p><i>Tap a session below to see who's playing and to sign up.</i></p>` : "") + weeksHtml
       : `<p>No sessions yet.</p>`) +
     (richLists.length ? `<h4>Who's signed up</h4>${richLists.join("")}` : "") +
-    (richPast.length ? `<details><summary>Past sessions (${richPast.length})</summary><ul>${richPast.slice(-20).join("")}</ul></details>` : "");
+    (richPast.length && !c.cfg.tapCard ? `<details><summary>Past sessions (${richPast.length})</summary><ul>${richPast.slice(-20).join("")}</ul></details>` : "");
   const richBlocks = (rich.match(/<(tr|li|details|p|h3|h4|table|ol|ul)\b/g) || []).length;
   const richOk = c.cfg.richPost && rich.length < 30000 && richBlocks < 450;
   return { text: lines.join("\n").trim(), kb, rich: richOk ? rich : null };
@@ -930,6 +934,12 @@ async function onGroupTap(c: Ctx, cb: any, sid: number) {
   const mem = await syncMember(c, u.id, SYNC_FRESH);
   if (!mem.member) return c.tg.answer(cb.id, { text: notMember(c), alert: true });
 
+  // карточка сессии вместо поста (видна только нажавшему); если эфемерные недоступны — по-старому
+  if (c.env.EPHEMERAL_REPLIES !== "0" && c.cfg.tapCard) {
+    const shown = await showOverlay(c, cb, await overlayView(c, u.id, sid));
+    if (shown) return shown;
+  }
+
   const user = await getUser(c, u.id);
   // Человек ещё ни разу не открывал бота: записываем через личку — он нажмёт Start,
   // и бот сможет сообщить ему о вытеснении, переходе из резерва и напомнить о тренировке.
@@ -994,6 +1004,133 @@ async function onGroupAction(c: Ctx, cb: any, data: string) {
     const st = t ? await statusOf(c, t.id, u.id) : null;
     const text = t && st ? `↔ Moved. ${statusText(c, t, st.entry, true)}` : "↔ Moved.";
     return groupReply(c, cb, esc(text), st ? [[{ text: "✖ Cancel", callback_data: `gc:${st.entry.bid}` }, await appButton(c)]] : undefined, "Moved");
+  }
+  return c.tg.answer(cb.id);
+}
+
+// ───────────────────────── карточка сессии поверх поста ─────────────────────────
+// Нажатие на сессию в посте показывает нажавшему (и только ему) карточку вместо поста:
+// кто записан и во сколько, свой статус и кнопки «Записаться / Отменить / Перенести / Назад».
+// Всё делается прямо в чате, без мини-апа. Карточка — эфемерное сообщение Telegram.
+
+const ephKey = (chat: number, uid: number) => `eph:${chat}:${uid}`;
+
+async function overlayView(c: Ctx, uid: number, sid: number, confirmCancel = false) {
+  const s = await getSession(c, sid);
+  if (!s) return { text: "This session no longer exists.", kb: [[{ text: "‹ Back", callback_data: "ob" }]] as Keyboard };
+  const p = fmtParts(s.starts_at, c.tz);
+  const [wd, d, m] = p.day.split(" ");
+  const head = `<b>${wd} ${d} ${m} · ${p.time}</b>\n${esc([s.level, s.coach, s.location].filter(Boolean).join(" · "))}`;
+  const back: Keyboard[number] = [{ text: "‹ Back", callback_data: "ob" }];
+  if (s.status !== "open") return { text: `${head}\n\n❌ This session is cancelled.`, kb: [back] };
+  if (s.starts_at <= Date.now()) return { text: `${head}\n\nThis session has already started.`, kb: [back] };
+
+  const entries = (await computeWeek(c, s.week)).sessions.get(sid)?.entries ?? [];
+  const ins = entries.filter((e) => e.state === "in");
+  const res = entries.filter((e) => e.state === "reserve");
+  const locked = s.starts_at - Date.now() <= c.lock;
+  const left = s.capacity - ins.length;
+  const countLine = left > 0 ? `<b>${ins.length}/${s.capacity}</b> · ${left === 1 ? "1 spot left" : `${left} spots left`}` : `<b>Full</b>${res.length ? ` · ${res.length} on the bench` : ""}`;
+  const row = (e: Entry, i: number) => {
+    const t = fmtParts(e.at, c.tz);
+    const me = e.uid === uid ? " ← you" : "";
+    return `${i}. ${esc(e.name)}${e.tag ? ` · <i>${esc(e.tag)}</i>` : ""} — ${t.day.split(" ").slice(1).join(" ")} ${t.time}${me}`;
+  };
+  const list = [
+    ...ins.map((e, i) => row(e, i + 1)),
+    ...(res.length ? ["<i>Bench</i>", ...res.map((e, i) => row(e, ins.length + i + 1))] : []),
+  ];
+
+  const mine = entries.find((e) => e.uid === uid);
+  const user = await getUser(c, uid);
+  const other = mine ? null : await weekSignup(c, uid, s.week, 0, sid);
+  let note = "";
+  let kb: Keyboard;
+  if (mine && confirmCancel) {
+    note = "Cancel your spot in this session?";
+    kb = [[{ text: "Yes, cancel", callback_data: `ocy:${sid}` }, { text: "No, keep it", callback_data: `ov:${sid}` }]];
+  } else if (mine) {
+    note = mine.state === "in" ? "✅ You're playing." : `📝 You're #${mine.pos} on the bench. You'll move in automatically if a spot opens.`;
+    kb = [[{ text: mine.state === "in" ? "✖ Cancel my spot" : "✖ Leave the bench", callback_data: `oc:${sid}` }], back];
+  } else {
+    // попадёт ли в состав: свободное место или (до фиксации) приоритет над последним из второй группы
+    const bumps = left <= 0 && !locked && user?.kind !== "family" && ins.some((e) => e.kind === "family");
+    const playing = left > 0 || bumps;
+    if (bumps) note = `Full, but ${c.cfg.prioPlural} come first: you'll take the spot of the latest ${c.cfg.other} sign-up.`;
+    else if (!playing) note = locked ? "The line-up is fixed now, so you'd join the bench." : "Full. You can join the bench and move in if a spot opens.";
+    const verb = playing ? "✅ Sign up" : "📝 Join the bench";
+    kb = other
+      ? [[{ text: `↔ Move here from ${dayOf(c, other)}`, callback_data: `om:${sid}` }], back]
+      : [[{ text: verb, callback_data: `os:${sid}` }], back];
+    if (other) note = (note ? note + "\n" : "") + `You already play on ${esc(dayOf(c, other))} this week. You can move your spot here.`;
+  }
+  const text = `${head}\n${countLine}${list.length ? "\n\n" + list.join("\n") : "\n\nNo one has signed up yet."}${note ? "\n\n" + note : ""}`;
+  return { text, kb };
+}
+
+/** Показать карточку: из поста — вместо поста; из самой карточки — правкой карточки */
+async function showOverlay(c: Ctx, cb: any, view: { text: string; kb: Keyboard }, toast?: string) {
+  const chat = cb.message.chat.id;
+  const uid = cb.from.id;
+  const fromOverlay = /^o/.test(cb.data || "");
+  if (fromOverlay) {
+    const id = Number(await getSetting(c, ephKey(chat, uid)));
+    if (id) {
+      const r = await c.tg.call("editEphemeralMessageText", {
+        chat_id: chat, receiver_user_id: uid, ephemeral_message_id: id,
+        text: view.text, parse_mode: "HTML", link_preview_options: { is_disabled: true },
+        reply_markup: { inline_keyboard: view.kb },
+      });
+      if (r.ok || /not modified/i.test(r.description || "")) return c.tg.answer(cb.id, toast ? { text: toast } : {});
+    }
+  }
+  const r = await c.tg.send(chat, view.text, view.kb, {
+    ephemeral_message_parameters: { callback_query_id: cb.id, replace_callback_query_message: !fromOverlay },
+  });
+  const eid = (r.result as any)?.ephemeral_message_id;
+  if (r.ok && eid) await setSetting(c, ephKey(chat, uid), String(eid));
+  if (r.ok) return c.tg.answer(cb.id, toast ? { text: toast } : {});
+  return null; // эфемерные сообщения недоступны — пусть вызывающий сделает по-старому
+}
+
+async function onOverlayAction(c: Ctx, cb: any, data: string) {
+  const uid = cb.from.id;
+  const chat = cb.message.chat.id;
+  const [cmd, a] = data.split(":");
+  const sid = Number(a);
+  if (cmd === "ob") {
+    const id = Number(await getSetting(c, ephKey(chat, uid)));
+    if (id) await c.tg.call("deleteEphemeralMessage", { chat_id: chat, receiver_user_id: uid, ephemeral_message_id: id });
+    return c.tg.answer(cb.id);
+  }
+  if (cmd === "ov") return showOverlay(c, cb, await overlayView(c, uid, sid));
+  if (cmd === "oc") return showOverlay(c, cb, await overlayView(c, uid, sid, true));
+  if (cmd === "ocy") {
+    const mine = (await statusOf(c, sid, uid))?.entry;
+    if (mine) {
+      const r = await opCancel(c, uid, mine.bid);
+      if (!r.ok) return c.tg.answer(cb.id, { text: r.msg, alert: true });
+    }
+    return showOverlay(c, cb, await overlayView(c, uid, sid), "Cancelled");
+  }
+  if (cmd === "os" || cmd === "om") {
+    const mem = await syncMember(c, uid, SYNC_FRESH);
+    if (!mem.member) return c.tg.answer(cb.id, { text: notMember(c), alert: true });
+    const user = await getUser(c, uid);
+    if ((c.cfg.requireBotStart && !user?.dm_ok) || !user?.kind) return c.tg.answer(cb.id, { url: await c.botLink(`s_${sid}`) });
+    if (cmd === "om") {
+      const s = await getSession(c, sid);
+      const other = s ? await weekSignup(c, uid, s.week, 0, sid) : null;
+      if (other && other.id !== sid) {
+        const msg = await doMove(c, uid, other.bid, sid);
+        if (!msg.startsWith("Moved")) return c.tg.answer(cb.id, { text: msg, alert: true });
+      }
+    } else {
+      const r = await signUp(c, uid, sid);
+      if (!r.ok) return c.tg.answer(cb.id, { text: r.text, alert: true });
+    }
+    const st = await statusOf(c, sid, uid);
+    return showOverlay(c, cb, await overlayView(c, uid, sid), st?.entry.state === "in" ? "✅ You're playing" : "📝 You're on the bench");
   }
   return c.tg.answer(cb.id);
 }
@@ -1701,6 +1838,7 @@ export default {
           const cb = update.callback_query;
           const data: string = cb.data || "";
           if (data.startsWith("b:")) await onGroupTap(c, cb, Number(data.slice(2)));
+          else if (/^o[a-z]*(:|$)/.test(data) && cb.message?.chat?.type !== "private") await onOverlayAction(c, cb, data);
           else if (/^g[a-z]*(:|$)/.test(data) && cb.message?.chat?.type !== "private") await onGroupAction(c, cb, data);
           else if (cb.message?.chat?.type === "private") await onPrivateCallback(c, cb, data);
           else await c.tg.answer(cb.id);
