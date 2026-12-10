@@ -95,6 +95,36 @@ export function weekLabel(week: string) {
     : `${a.getUTCDate()} ${mon(a)} – ${b.getUTCDate()} ${mon(b)}`;
 }
 
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/**
+ * Период поста — один календарный месяц (по времени клуба).
+ * month: «2027-01», «jan», «january»; без него — месяц ближайшей предстоящей сессии.
+ */
+export async function monthRange(c: Ctx, month?: string) {
+  let y = 0, m = 0;
+  const t = (month || "").trim().toLowerCase();
+  const iso = t.match(/^(\d{4})-(\d{1,2})$/);
+  const byName = MONTHS.findIndex((n) => t.length >= 3 && n.toLowerCase().startsWith(t));
+  const nowLocal = localDate(Date.now(), c.tz);
+  if (iso) [y, m] = [Number(iso[1]), Number(iso[2])];
+  else if (byName >= 0) {
+    [y, m] = [Number(nowLocal.slice(0, 4)), byName + 1];
+    if (m < Number(nowLocal.slice(5, 7))) y++; // «jan» в декабре — январь следующего года
+  } else {
+    const next = await c.db
+      .prepare(`SELECT starts_at FROM sessions WHERE starts_at > ? AND status='open' ORDER BY starts_at LIMIT 1`)
+      .bind(Date.now())
+      .first<{ starts_at: number }>();
+    const d = localDate(next?.starts_at ?? Date.now(), c.tz);
+    [y, m] = [Number(d.slice(0, 4)), Number(d.slice(5, 7))];
+  }
+  const ym = (yy: number, mm: number) => `${yy}-${String(mm).padStart(2, "0")}-01 00:00`;
+  const from = parseLocal(ym(y, m), c.tz)!;
+  const to = parseLocal(m === 12 ? ym(y + 1, 1) : ym(y, m + 1), c.tz)!;
+  return { from, to, name: MONTHS[m - 1], matched: !!iso || byName >= 0 };
+}
+
 export const hoursText = (h: number) => (h === 1 ? "1 hour" : `${h} hours`);
 const lockNote = (c: Ctx) =>
   c.lock ? `The line-up is fixed ${hoursText(c.lock / HOUR)} before the start; after that, free spots go to the reserve list in order.` : "";
@@ -541,6 +571,21 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   const day = (s: Session) => fmtParts(s.starts_at, c.tz).day.split(" ").slice(0, 2).join(" ");
   const time = (s: Session) => fmtParts(s.starts_at, c.tz).time;
 
+  // Легенда: у какого дня и времени какой уровень, тренер и корт — один раз наверху.
+  // Сессия, которая совпадает с легендой, занимает одну строку; разовая или изменённая — с подробностями.
+  const keyOf = (s: Session) => `${fmtParts(s.starts_at, c.tz).day.split(" ")[0]} ${time(s)}`;
+  const descOf = (s: Session) => [s.level || "Session", s.coach, s.location].filter(Boolean).map((t) => esc(String(t))).join(" · ");
+  const legend = new Map<string, string | null>(); // null — у этого дня разные варианты, в легенду не попадает
+  for (const s of all) {
+    if (s.starts_at <= now || s.status === "cancelled") continue;
+    const k = keyOf(s), d = descOf(s);
+    legend.set(k, legend.has(k) && legend.get(k) !== d ? null : d);
+  }
+  const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const order = (k: string) => ((DOW.indexOf(k.split(" ")[0]) - c.cfg.weekStart + 7) % 7) * 10000 + Number(k.split(" ")[1].replace(":", ""));
+  const shown = ([...legend].filter(([, d]) => d) as [string, string][]).sort((a, b) => order(a[0]) - order(b[0]));
+  if (shown.length) head.push(`<blockquote>${shown.map(([k, d]) => `<b>${esc(k)}</b> ${d}`).join("\n")}</blockquote>`, "");
+
   for (const s of all) {
     const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
     const ins = entries.filter((e) => e.state === "in");
@@ -554,16 +599,15 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       );
       continue;
     }
-    const lvl = shortLevel(s.level) || "Session";
-    const where = [s.coach, s.location].filter(Boolean).map((t) => esc(String(t))).join(" · ");
+    const inLegend = legend.get(keyOf(s)) === descOf(s);
     if (s.status === "cancelled") {
-      blocks.push({ week: s.week, text: `<blockquote><s><b>${esc(day(s))}</b> ${time(s)} ${esc(lvl)}</s> · cancelled</blockquote>` });
+      blocks.push({ week: s.week, text: `<blockquote><s><b>${esc(day(s))}</b> ${time(s)}</s> · cancelled</blockquote>` });
       continue;
     }
     const full = ins.length >= s.capacity;
     const count = full ? `full${res.length ? ` +${res.length}` : ""}` : `${ins.length}/${s.capacity}`;
-    const lines = [`<b>${esc(day(s))}</b> ${time(s)} ${esc(lvl)} · <b>${count}</b>`];
-    if (where) lines.push(where);
+    const lines = [`<b>${esc(day(s))}</b> ${time(s)} · <b>${count}</b>`];
+    if (!inLegend) lines.push(`<i>${descOf(s)}</i>`);
     // POST_NAMES: full — имя и фамилия со ссылкой на профиль, short — «Anna K.», none — только счётчик
     const nm = (e: Entry) => {
       if (c.cfg.postNames === "short") {
@@ -573,18 +617,18 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
     };
     if (c.cfg.postNames !== "none") {
-      lines.push(ins.length ? ins.map(nm).join(", ") : "<i>No one yet</i>");
+      if (ins.length) lines.push(ins.map(nm).join(", "));
       if (res.length) lines.push(`<i>Bench: ${res.map(nm).join(", ")}</i>`);
     }
     blocks.push({
       week: s.week,
-      text: `<blockquote expandable>${lines.join("\n")}</blockquote>`,
+      text: `<blockquote${lines.length > 3 ? " expandable" : ""}>${lines.join("\n")}</blockquote>`,
       button: { text: `${full ? c.cfg.iconFull : c.cfg.iconOpen} ${day(s)} · ${count}`, callback_data: `b:${s.id}` },
     });
   }
   if (pastLines.length) {
-    const shown = pastLines.slice(-20);
-    head.push(`<blockquote expandable>✔️ Past sessions (${pastLines.length})\n${shown.join("\n")}</blockquote>`, "");
+    const last = pastLines.slice(-20);
+    head.push(`<blockquote expandable>✔️ Past sessions (${pastLines.length})\n${last.join("\n")}</blockquote>`, "");
   }
 
   // Telegram ограничивает текст 4096 символами (после разбора разметки).
@@ -1457,20 +1501,22 @@ async function onMessage(c: Ctx, msg: any) {
     case "/post": {
       if (isPrivate) return c.tg.send(chat, "Send /post in the club group (the bot must be a member).");
       await rememberGroup(c, chat);
-      let from = Date.now();
-      let to: number | null = null;
-      let titleArgs = args;
+      // /post — ближайший месяц; /post jan или /post 2027-01 — этот месяц; /post 1.12 15.12 — свой период
+      let from: number, to: number | null, title: string;
       const d1 = args[0] ? dayStart(args[0], c.tz) : null;
       const d2 = args[1] ? dayStart(args[1], c.tz) : null;
-      if (d1 !== null) {
+      const mr = await monthRange(c, args[0]);
+      if (args[0] && mr.matched) {
+        [from, to] = [mr.from, mr.to];
+        title = args.slice(1).join(" ") || `${c.cfg.postTitle} · ${mr.name}`;
+      } else if (d1 !== null) {
         from = d1;
-        titleArgs = args.slice(1);
-        if (d2 !== null) {
-          to = d2 + 24 * HOUR; // включительно
-          titleArgs = args.slice(2);
-        }
+        to = d2 !== null ? d2 + 24 * HOUR : null; // включительно
+        title = args.slice(d2 !== null ? 2 : 1).join(" ") || c.cfg.postTitle;
+      } else {
+        [from, to] = [mr.from, mr.to];
+        title = args.join(" ") || `${c.cfg.postTitle} · ${mr.name}`;
       }
-      const title = titleArgs.join(" ") || c.cfg.postTitle;
       if ((await opPublish(c, chat, title, from, to)) && c.cfg.postDeleteCommand) {
         await c.tg.call("deleteMessage", { chat_id: chat, message_id: msg.message_id }); // если у бота есть права
       }

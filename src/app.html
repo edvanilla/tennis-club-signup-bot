@@ -230,6 +230,16 @@
   }
 
   // ───────── мгновенный отклик: как изменится список после нажатия ─────────
+  // месяцы, в которых есть предстоящие сессии, — для поста в группе (пост всегда на один месяц)
+  function pubMonths() {
+    const seen = new Map();
+    for (const x of S.sessions) {
+      if (x.past || x.cancelled || !x.date) continue;
+      const v = x.date.slice(0, 7);
+      if (!seen.has(v)) seen.set(v, new Date(v + "-01T12:00:00Z").toLocaleString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }));
+    }
+    return [...seen].map(([v, label]) => ({ v, label }));
+  }
   const meP = () => ({ uid: S.me.id, name: S.me.name, photo: S.me.photo });
   const sById = (id) => S.sessions.find((x) => x.id === Number(id));
   function guessJoin(sid) {
@@ -439,6 +449,7 @@
       <div class="h2">Club group</div>
       <div class="card">
         <div class="field" style="margin-top:0"><label>Title of the sign-up post</label><input id="p-title" value="${esc(S.club.postTitle)}"></div>
+        <div class="field"><label>Month</label><select id="p-month">${pubMonths().map((m) => `<option value="${m.v}">${esc(m.label)}</option>`).join("")}</select></div>
         <div class="actions">
           <button class="btn wide" data-a="a-publish" ${A.groupKnown ? "" : "disabled"}>Post to the group</button>
           <button class="btn quiet" data-a="a-export">Export CSV</button>
@@ -620,7 +631,7 @@
         break;
       }
       case "a-cancel": if (await confirmBox(`Cancel the session on ${d.what}? Everyone signed up gets a message.`)) await act("admin/cancel-session", { sid: Number(d.sid) }); break;
-      case "a-publish": await act("admin/publish", { title: val("p-title") }); break;
+      case "a-publish": await act("admin/publish", { title: val("p-title"), month: val("p-month") }); break;
       case "a-export": await act("admin/export", {}); break;
     }
   });
