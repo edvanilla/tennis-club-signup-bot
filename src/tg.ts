@@ -41,6 +41,24 @@ export class TG {
     });
   }
 
+  /** Rich message (Bot API 10.1+): HTML с таблицами и раскрывающимися блоками */
+  sendRich(chat_id: number, html: string, kb?: Keyboard) {
+    return this.call<{ message_id: number }>("sendRichMessage", {
+      chat_id,
+      rich_message: { html, skip_entity_detection: true },
+      ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}),
+    });
+  }
+
+  editRich(chat_id: number, message_id: number, html: string, kb?: Keyboard) {
+    return this.call("editMessageText", {
+      chat_id,
+      message_id,
+      rich_message: { html, skip_entity_detection: true },
+      reply_markup: { inline_keyboard: kb ?? [] },
+    });
+  }
+
   answer(id: string, opts: { text?: string; alert?: boolean; url?: string } = {}) {
     return this.call("answerCallbackQuery", {
       callback_query_id: id,

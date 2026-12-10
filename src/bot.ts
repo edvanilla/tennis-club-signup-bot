@@ -48,6 +48,7 @@ export interface Env {
   POST_TITLE?: string;
   POST_DELETE_COMMAND?: string;
   PIN_POST?: string;
+  RICH_POST?: string;
   DEFAULT_WEEKS?: string;
   BUTTON_OPEN_ICON?: string;
   BUTTON_FULL_ICON?: string;
@@ -68,7 +69,7 @@ export type Session = {
   status: string;
 };
 export type TgUser = { id: number; first_name: string; last_name?: string; username?: string };
-export type Entry = { bid: number; uid: number; name: string; kind: string | null; state: "in" | "reserve"; pos: number; at: number };
+export type Entry = { bid: number; uid: number; name: string; kind: string | null; state: "in" | "reserve"; pos: number; at: number; tag: string | null };
 
 export const HOUR = 3_600_000;
 /** Сколько считать сверку с группой свежей при нажатиях (ушедших из группы убирает крон) */
@@ -181,6 +182,7 @@ export function readConfig(env: Env) {
     postTitle: env.POST_TITLE || "Sessions sign-up",
     postDeleteCommand: flag(env.POST_DELETE_COMMAND, true),
     pinPost: flag(env.PIN_POST, true),
+    richPost: flag(env.RICH_POST, true),
     defaultWeeks: num(env.DEFAULT_WEEKS, 4, 1),
     iconOpen: env.BUTTON_OPEN_ICON ?? "🎾",
     iconFull: env.BUTTON_FULL_ICON ?? "⏳",
@@ -430,12 +432,12 @@ export async function computeWeek(c: Ctx, week: string) {
   const rows = (
     await c.db
       .prepare(
-        `SELECT b.id AS bid, b.session_id AS sid, b.user_id AS uid, b.created_at, b.state, u.name, u.kind
+        `SELECT b.id AS bid, b.session_id AS sid, b.user_id AS uid, b.created_at, b.state, u.name, u.kind, u.tag
          FROM bookings b JOIN sessions s ON s.id=b.session_id JOIN users u ON u.id=b.user_id
          WHERE s.week=? AND s.status='open' AND b.status='active'`,
       )
       .bind(week)
-      .all<{ bid: number; sid: number; uid: number; created_at: number; state: string | null; name: string; kind: string | null }>()
+      .all<{ bid: number; sid: number; uid: number; created_at: number; state: string | null; name: string; kind: string | null; tag: string | null }>()
   ).results;
 
   const result = new Map<number, { session: Session; entries: Entry[] }>();
@@ -472,6 +474,7 @@ export async function computeWeek(c: Ctx, week: string) {
       state: i < inCount ? "in" : "reserve",
       pos: i < inCount ? 0 : i - inCount + 1,
       at: r.created_at,
+      tag: r.kind === "family" ? r.tag || c.cfg.other : null,
     }));
     result.set(s.id, { session: s, entries });
   }
@@ -578,6 +581,11 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   // по нажатию раскрываются тренер, корт и кто играет. Сессии сгруппированы по неделям.
   const blocks: { week: string; text: string; button?: Keyboard[number][number] }[] = [];
   const pastLines: string[] = [];
+  // то же содержимое для «rich message» (таблица сессий и раскрывающиеся списки игроков)
+  const richRows: string[] = [];
+  const richLists: string[] = [];
+  const richPast: string[] = [];
+  let richWeek: string | null = null;
   const day = (s: Session) => fmtParts(s.starts_at, c.tz).day.split(" ").slice(0, 2).join(" ");
   const time = (s: Session) => fmtParts(s.starts_at, c.tz).time;
 
@@ -599,10 +607,17 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
           ? `<s>${esc(whenOf(c, s))}</s> cancelled`
           : `${esc(whenOf(c, s))} — ${esc(s.level || "Session")}, ${ins.length}/${s.capacity}`,
       );
+      richPast.push(`<li>${pastLines[pastLines.length - 1]}</li>`);
       continue;
+    }
+    if (s.week !== richWeek) {
+      // строка-разделитель недели в таблице
+      richRows.push(`<tr><td colspan="4"><b>${esc(weekLabel(s.week))}</b></td></tr>`);
+      richWeek = s.week;
     }
     if (s.status === "cancelled") {
       blocks.push({ week: s.week, text: `<blockquote><s><b>${esc(date(s))}</b> ${time(s)}</s> · cancelled</blockquote>` });
+      richRows.push(`<tr><td><s>${esc(date(s))}</s></td><td><s>${time(s)}</s></td><td><i>cancelled</i></td><td></td></tr>`);
       continue;
     }
     const full = ins.length >= s.capacity;
@@ -617,6 +632,22 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       }
       return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
     };
+    richRows.push(
+      `<tr><td><b>${esc(date(s))}</b></td><td>${time(s)}</td><td>${desc || "Session"}</td><td align="right"><b>${count}</b></td></tr>`,
+    );
+    if (c.cfg.postNames !== "none" && entries.length) {
+      // как список голосов в опросе: по порядку очереди, со временем записи и тегом второй группы
+      const li = (e: Entry) => {
+        const t = fmtParts(e.at, c.tz);
+        return `<li>${nm(e)}${e.tag ? ` <i>${esc(e.tag)}</i>` : ""} — ${t.day.split(" ").slice(1).join(" ")} ${t.time}</li>`;
+      };
+      richLists.push(
+        `<details><summary><b>${esc(date(s))} ${time(s)}</b> · ${count}</summary>` +
+          (ins.length ? `<ol>${ins.map(li).join("")}</ol>` : "") +
+          (res.length ? `<p><i>Bench</i></p><ol start="${ins.length + 1}">${res.map(li).join("")}</ol>` : "") +
+          `</details>`,
+      );
+    }
     if (c.cfg.postNames !== "none") {
       if (ins.length) lines.push(ins.map(nm).join(", "));
       if (res.length) lines.push(`<i>Bench: ${res.map(nm).join(", ")}</i>`);
@@ -674,7 +705,19 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     { text: "📱 Open app", url: `https://t.me/${await c.bot()}?startapp=s` },
     { text: "📋 My sessions", url: await c.botLink("my") },
   ]);
-  return { text: lines.join("\n").trim(), kb };
+  // rich message: таблица сессий, ниже — кто записался. Лимиты Telegram: 32 768 символов и 500 блоков;
+  // если не помещается — пост остаётся обычным текстом.
+  const title = `${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}${esc(board.title || c.cfg.postTitle)}`;
+  const rich =
+    `<h3>${title}</h3>` +
+    (richRows.length
+      ? `<table bordered striped compact><tr><th>Date</th><th>Time</th><th>Session</th><th>Spots</th></tr>${richRows.join("")}</table>`
+      : `<p>No sessions yet.</p>`) +
+    (richLists.length ? `<h4>Who's signed up</h4>${richLists.join("")}` : "") +
+    (richPast.length ? `<details><summary>Past sessions (${richPast.length})</summary><ul>${richPast.slice(-20).join("")}</ul></details>` : "");
+  const richBlocks = (rich.match(/<(tr|li|details|p|h3|h4|table|ol|ul)\b/g) || []).length;
+  const richOk = c.cfg.richPost && rich.length < 30000 && richBlocks < 450;
+  return { text: lines.join("\n").trim(), kb, rich: richOk ? rich : null };
 }
 
 
@@ -690,11 +733,14 @@ async function editBoards(c: Ctx) {
     .bind(Date.now() - 2 * HOUR)
     .all<{ id: number; chat_id: number; message_id: number; title: string; from_ms: number; to_ms: number | null }>();
   for (const b of boards.results) {
-    const { text, kb } = await boardContent(c, b);
+    const { text, kb, rich } = await boardContent(c, b);
     // неизменившиеся посты не трогаем: каждая правка тратит лимит Telegram на группу
-    const sig = await sha(text + JSON.stringify(kb));
+    const sig = await sha((rich ?? text) + JSON.stringify(kb));
     if ((await getSetting(c, `board_sig_${b.id}`)) === sig) continue;
-    const r = await c.tg.edit(b.chat_id, b.message_id, text, kb);
+    let r = rich ? await c.tg.editRich(b.chat_id, b.message_id, rich, kb) : await c.tg.edit(b.chat_id, b.message_id, text, kb);
+    // rich не прошёл (не про лимит и не «не изменилось») — правим обычным текстом
+    if (rich && !r.ok && !(r as any).parameters?.retry_after && !/not modified|not found/i.test(r.description || ""))
+      r = await c.tg.edit(b.chat_id, b.message_id, text, kb);
     if (r.ok || /not modified/i.test(r.description || "")) await setSetting(c, `board_sig_${b.id}`, sig);
     if (!r.ok && /message to edit not found|chat not found/i.test(r.description || "")) {
       await c.db.prepare(`DELETE FROM boards WHERE id=?`).bind(b.id).run();
@@ -1308,8 +1354,9 @@ export async function opSetKind(c: Ctx, uid: number, kind: "employee" | "family"
 
 /** Опубликовать живой список сессий в группе */
 export async function opPublish(c: Ctx, chat: number, title: string, from = Date.now(), to: number | null = null) {
-  const { text, kb } = await boardContent(c, { title, from_ms: from, to_ms: to });
-  const sent = await c.tg.send(chat, text, kb);
+  const { text, kb, rich } = await boardContent(c, { title, from_ms: from, to_ms: to });
+  let sent = rich ? await c.tg.sendRich(chat, rich, kb) : await c.tg.send(chat, text, kb);
+  if (rich && !sent.ok) sent = await c.tg.send(chat, text, kb); // rich не поддерживается — обычный текст
   if (!sent.ok || !sent.result) return false;
   if (c.cfg.pinPost) {
     // Закрепляем новый пост без уведомления и снимаем закреп со своих старых постов.
@@ -1339,7 +1386,7 @@ export async function opPublish(c: Ctx, chat: number, title: string, from = Date
     .prepare(`INSERT INTO boards(chat_id,message_id,title,from_ms,to_ms) VALUES(?,?,?,?,?)`)
     .bind(chat, sent.result.message_id, title, from, to)
     .run();
-  await setSetting(c, `board_sig_${ins.meta.last_row_id}`, await sha(text + JSON.stringify(kb)));
+  await setSetting(c, `board_sig_${ins.meta.last_row_id}`, await sha((rich ?? text) + JSON.stringify(kb)));
   return true;
 }
 
