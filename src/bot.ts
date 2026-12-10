@@ -70,6 +70,8 @@ export type TgUser = { id: number; first_name: string; last_name?: string; usern
 export type Entry = { bid: number; uid: number; name: string; kind: string | null; state: "in" | "reserve"; pos: number };
 
 export const HOUR = 3_600_000;
+/** Сколько считать сверку с группой свежей при нажатиях (ушедших из группы убирает крон) */
+export const SYNC_FRESH = 10 * 60_000;
 
 // Шаблон недели, если DEFAULT_TEMPLATE не задан в конфиге (дальше меняется командой /template)
 const FALLBACK_TEMPLATE = `Wed 19:00 | Beginners | | | 4
@@ -228,7 +230,7 @@ export async function upsertUser(c: Ctx, u: TgUser, dmOk = false) {
 }
 
 export async function getUser(c: Ctx, id: number) {
-  return c.db.prepare(`SELECT * FROM users WHERE id=?`).bind(id).first<{ id: number; name: string; kind: string | null; tag: string | null; dm_ok: number }>();
+  return c.db.prepare(`SELECT * FROM users WHERE id=?`).bind(id).first<{ id: number; name: string; kind: string | null; tag: string | null; dm_ok: number; synced_at: number | null }>();
 }
 
 export async function getSession(c: Ctx, id: number) {
@@ -267,9 +269,14 @@ function classifyTag(c: Ctx, tag: string | null): "employee" | "family" {
  * Проверяет, что человек состоит в группе клуба, и обновляет его статус по тегу в группе.
  * Если проверить не получилось (группа не задана или Telegram не ответил) — не блокируем.
  */
-export async function syncMember(c: Ctx, uid: number) {
+export async function syncMember(c: Ctx, uid: number, maxAgeMs = 0) {
   const gid = await groupId(c);
   if (!gid) return { member: true, changed: false };
+  if (maxAgeMs) {
+    // недавно сверяли — берём из базы, без запроса к Telegram (крон всё равно сверяет всех регулярно)
+    const u = await getUser(c, uid);
+    if (u?.synced_at && Date.now() - u.synced_at < maxAgeMs) return { member: true, changed: false };
+  }
   const r = await c.tg.call<any>("getChatMember", { chat_id: gid, user_id: uid });
   if (!r.ok || !r.result) return { member: true, changed: false };
   const m = r.result;
@@ -278,7 +285,8 @@ export async function syncMember(c: Ctx, uid: number) {
   const tag: string | null = m.tag ?? m.custom_title ?? null;
   const kind = classifyTag(c, tag);
   const before = await getUser(c, uid);
-  await c.db.prepare(`UPDATE users SET tag=?, kind=?, synced_at=? WHERE id=?`).bind(tag, kind, Date.now(), uid).run();
+  // не участнику «свежесть» не ставим, чтобы его проверяли при каждом нажатии
+  await c.db.prepare(`UPDATE users SET tag=?, kind=?, synced_at=? WHERE id=?`).bind(tag, kind, member ? Date.now() : null, uid).run();
   return { member, changed: before?.kind !== kind };
 }
 
@@ -450,17 +458,21 @@ export async function recomputeWeek(c: Ctx, week: string, actor?: { uid: number;
         .run();
       if (!r.meta.changes || old === null) continue; // новая заявка — человеку ответили сразу
       if (actor && actor.uid === e.uid && actor.sid === s.id) continue;
-      if (e.state === "in") {
-        await dm(c, e.uid, `🎾 <b>You're in!</b> A spot opened up.\n\n${card(c, s)}`, await sessionKb(c, e.bid));
-      } else {
-        await dm(
-          c,
-          e.uid,
-          `⚠️ <b>You're on the bench now</b>, #${e.pos} in line\n\n${card(c, s)}\n\n` +
-            `${cap(c.cfg.prioPlural)} have priority when a session is full. If a spot opens, you're back in automatically.`,
-          await sessionKb(c, e.bid, true),
-        );
-      }
+      // сообщения отправляем после ответа тому, кто нажал кнопку, — его клик не ждёт Telegram
+      const uidTo = e.uid, bid = e.bid, pos = e.pos, inNow = e.state === "in";
+      c.defer(async () => {
+        if (inNow) {
+          await dm(c, uidTo, `🎾 <b>You're in!</b> A spot opened up.\n\n${card(c, s)}`, await sessionKb(c, bid));
+        } else {
+          await dm(
+            c,
+            uidTo,
+            `⚠️ <b>You're on the bench now</b>, #${pos} in line\n\n${card(c, s)}\n\n` +
+              `${cap(c.cfg.prioPlural)} have priority when a session is full. If a spot opens, you're back in automatically.`,
+            await sessionKb(c, bid, true),
+          );
+        }
+      });
     }
   }
   return sessions;
@@ -649,7 +661,7 @@ export async function refreshBoards(c: Ctx) {
   const now = Date.now();
   await setSetting(c, "boards_dirty_at", String(now));
   const last = Number((await getSetting(c, "boards_edit_at")) || 0);
-  if (now - last >= c.cfg.editGap) return flushBoards(c);
+  if (now - last >= c.cfg.editGap) return c.defer(() => flushBoards(c));
   c.defer(async () => {
     await new Promise((r) => setTimeout(r, Math.max(0, last + c.cfg.editGap - now) + 300));
     await flushBoards(c);
@@ -816,7 +828,7 @@ async function onGroupTap(c: Ctx, cb: any, sid: number) {
   if (s.starts_at <= Date.now()) return c.tg.answer(cb.id, { text: "This session has already started.", alert: true });
 
   await rememberGroup(c, cb.message.chat.id);
-  const mem = await syncMember(c, u.id);
+  const mem = await syncMember(c, u.id, SYNC_FRESH);
   if (!mem.member) return c.tg.answer(cb.id, { text: notMember(c), alert: true });
 
   const user = await getUser(c, u.id);

@@ -31,6 +31,7 @@ import {
   opCancelSession,
   opRemove,
   opPublish,
+  SYNC_FRESH,
   opExport,
   opEditSession,
 } from "./bot";
@@ -239,7 +240,7 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
   const body: any = req.method === "POST" ? await req.json().catch(() => ({})) : {};
   const route = url.pathname.slice("/api/".length);
   const isAdmin = c.isAdmin(uid);
-  const { member } = await syncMember(c, uid);
+  const { member } = await syncMember(c, uid, SYNC_FRESH);
   const reply = async (ok: boolean, msg: string, extra: Record<string, unknown> = {}) =>
     json({ ok, msg, ...extra, state: await buildState(c, uid, member) });
 

@@ -203,23 +203,62 @@
     return r.json();
   }
 
-  async function act(path, body, { quiet = false, msg } = {}) {
+  // guess — «оптимистичное» изменение: показываем результат нажатия сразу, не дожидаясь сервера.
+  // Ответ сервера потом заменяет картинку целиком; при ошибке возвращаем как было.
+  async function act(path, body, { quiet = false, msg, guess } = {}) {
     if (busy) return null;
     busy = true;
+    const before = guess ? JSON.parse(JSON.stringify(S)) : null;
+    if (guess) {
+      try { guess(); render(); } catch (e) { S = before; }
+    }
     try {
       const r = await api(path, body);
       if (r.state) S = r.state;
+      else if (before && r.ok === false) S = before;
       if (!quiet) toast(msg && r.ok ? msg : r.msg);
       haptic(r.ok === false ? "error" : "success");
       render();
       return r;
     } catch (e) {
+      if (before) { S = before; render(); }
       toast("Couldn't reach the club bot. Check your connection and try again.");
       return null;
     } finally {
       busy = false;
     }
   }
+
+  // ───────── мгновенный отклик: как изменится список после нажатия ─────────
+  const meP = () => ({ uid: S.me.id, name: S.me.name, photo: S.me.photo });
+  const sById = (id) => S.sessions.find((x) => x.id === Number(id));
+  function guessJoin(sid) {
+    const s = sById(sid);
+    if (!s || s.mine) return;
+    if (s.in.length < s.capacity) {
+      s.in.push(meP());
+      s.mine = { bid: 0, state: "in", pos: 0 };
+    } else if (s.wouldPlay) {
+      // вытесняем последнего в составе (он с наименьшим приоритетом) — точный порядок пришлёт сервер
+      s.reserve.unshift(s.in.pop());
+      s.in.push(meP());
+      s.mine = { bid: 0, state: "in", pos: 0 };
+    } else {
+      s.reserve.push(meP());
+      s.mine = { bid: 0, state: "reserve", pos: s.reserve.length };
+    }
+    s.wouldPlay = false; s.bumps = false;
+  }
+  function guessLeave(bid) {
+    const s = S.sessions.find((x) => x.mine && x.mine.bid === Number(bid));
+    if (!s) return;
+    const wasIn = s.mine.state === "in";
+    s.in = s.in.filter((p) => p.uid !== S.me.id);
+    s.reserve = s.reserve.filter((p) => p.uid !== S.me.id);
+    if (wasIn && s.reserve.length && s.in.length < s.capacity) s.in.push(s.reserve.shift());
+    s.mine = null;
+  }
+  const guessMove = (bid, sid) => () => { guessLeave(bid); guessJoin(sid); };
 
   // ───────── аватарки ─────────
   const COLORS = ["#d9776f", "#6fae63", "#5b9bd5", "#9a86d8", "#e07aa8", "#58b3b5", "#e39a5c"];
@@ -528,11 +567,11 @@
       case "tab": tab = d.t; render(); window.scrollTo(0, 0); break;
       case "week": week = d.w; render(); window.scrollTo(0, 0); break;
       case "signup": {
-        let r = await act("signup", { sid: Number(d.sid) }, { quiet: true });
-        if (r && r.needKind) { const k = await kindSheet(); if (!k) break; await act("kind", { kind: k.v }, { quiet: true }); r = await act("signup", { sid: Number(d.sid) }, { quiet: true }); }
+        let r = await act("signup", { sid: Number(d.sid) }, { quiet: true, guess: () => guessJoin(d.sid) });
+        if (r && r.needKind) { const k = await kindSheet(); if (!k) break; await act("kind", { kind: k.v }, { quiet: true }); r = await act("signup", { sid: Number(d.sid) }, { quiet: true, guess: () => guessJoin(d.sid) }); }
         if (r && r.conflict) {
           if (await confirmBox(`You've reached the weekly limit (${weekRule()}). Move your earlier sign-up here?`)) {
-            const m = await act("move", r.conflict, { quiet: true });
+            const m = await act("move", r.conflict, { quiet: true, guess: guessMove(r.conflict.bid, r.conflict.sid) });
             if (m && m.ok) toast(landed(r.conflict.sid)); else if (m) toast(m.msg);
           }
           break;
@@ -546,7 +585,7 @@
         if (!pick) break;
         if (pick.full && !(await confirmBox("That session is full, so you'll go on the bench and give up your current spot. Move anyway?"))) break;
         if (!pick.full && pick.bumps && !(await confirmBox(bumpText()))) break;
-        const r = await act("move", { bid: Number(d.bid), sid: Number(pick.v) }, { quiet: true });
+        const r = await act("move", { bid: Number(d.bid), sid: Number(pick.v) }, { quiet: true, guess: guessMove(d.bid, pick.v) });
         if (r && r.ok) toast(landed(Number(pick.v))); else if (r) toast(r.msg);
         break;
       }
@@ -556,12 +595,12 @@
           : d.bumps
             ? `${bumpText()} Move your sign-up from ${d.from}?`
             : `Move your sign-up from ${d.from} to this session?`))) break;
-        const r = await act("move", { bid: Number(d.bid), sid: Number(d.sid) }, { quiet: true });
+        const r = await act("move", { bid: Number(d.bid), sid: Number(d.sid) }, { quiet: true, guess: guessMove(d.bid, d.sid) });
         if (r && r.ok) toast(landed(Number(d.sid))); else if (r) toast(r.msg);
         break;
       }
       case "cancel":
-        if (await confirmBox(`Cancel your sign-up for ${d.what}?`)) await act("cancel", { bid: Number(d.bid) }, { msg: "Sign-up cancelled" });
+        if (await confirmBox(`Cancel your sign-up for ${d.what}?`)) await act("cancel", { bid: Number(d.bid) }, { msg: "Sign-up cancelled", guess: () => guessLeave(d.bid) });
         break;
       // ── управление
       case "a-week": await act("admin/week", { date: val("w-date"), weeks: Number(val("w-n")) }); break;
