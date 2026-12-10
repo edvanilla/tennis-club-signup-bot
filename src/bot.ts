@@ -39,6 +39,16 @@ export interface Env {
   APP_AUTH_MAX_AGE_HOURS?: string;
   APP_COLOR_COURT?: string;
   APP_COLOR_MARK?: string;
+  WEEK_START?: string;
+  REQUIRE_BOT_START?: string;
+  MEMBERS_ONLY?: string;
+  REMIND_BENCH?: string;
+  POST_NAMES?: string;
+  POST_TITLE?: string;
+  POST_DELETE_COMMAND?: string;
+  DEFAULT_WEEKS?: string;
+  BUTTON_OPEN_ICON?: string;
+  BUTTON_FULL_ICON?: string;
   EPHEMERAL_REPLIES?: string; // "0" — отключить ответы «видно только вам» в группе
   GROUP_ANNOUNCE?: string; // "0" — не объявлять в группе об отмене/изменении сессий
   ADMIN_IDS?: string;
@@ -75,6 +85,9 @@ const lockNote = (c: Ctx) =>
 
 export const cap = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
 
+const flag = (v: string | undefined, def: boolean) =>
+  v === undefined || v === "" ? def : !["0", "false", "no", "off"].includes(v.trim().toLowerCase());
+
 const num = (v: string | undefined, def: number, min = 0) => {
   const n = Number(v);
   return v !== undefined && v !== "" && Number.isFinite(n) && n >= min ? n : def;
@@ -104,6 +117,20 @@ export function readConfig(env: Env) {
     authMaxAge: num(env.APP_AUTH_MAX_AGE_HOURS, 168, 1) * 3600,
     colorCourt: env.APP_COLOR_COURT || "#3f8a52",
     colorMark: env.APP_COLOR_MARK || "#d7f23c",
+    // день начала недели (для лимита записей и недель в приложении): mon, tue, … sun → JS: 0 = вс, 1 = пн
+    weekStart: (() => {
+      const i = WEEKDAYS.indexOf(String(env.WEEK_START || "mon").trim().toLowerCase().slice(0, 3));
+      return i < 0 ? 1 : (i + 1) % 7;
+    })(),
+    requireBotStart: flag(env.REQUIRE_BOT_START, true),
+    membersOnly: flag(env.MEMBERS_ONLY, true),
+    remindBench: flag(env.REMIND_BENCH, false),
+    postNames: (["full", "short", "none"].includes(String(env.POST_NAMES)) ? env.POST_NAMES : "full") as "full" | "short" | "none",
+    postTitle: env.POST_TITLE || "Sessions sign-up",
+    postDeleteCommand: flag(env.POST_DELETE_COMMAND, true),
+    defaultWeeks: num(env.DEFAULT_WEEKS, 4, 1),
+    iconOpen: env.BUTTON_OPEN_ICON ?? "🎾",
+    iconFull: env.BUTTON_FULL_ICON ?? "⏳",
   };
 }
 
@@ -232,7 +259,8 @@ export async function syncMember(c: Ctx, uid: number) {
   const r = await c.tg.call<any>("getChatMember", { chat_id: gid, user_id: uid });
   if (!r.ok || !r.result) return { member: true, changed: false };
   const m = r.result;
-  const member = ["creator", "administrator", "member"].includes(m.status) || (m.status === "restricted" && !!m.is_member);
+  // MEMBERS_ONLY=0 — записываться могут все; теги всё равно читаем, чтобы знать группу участника
+  const member = !c.cfg.membersOnly || ["creator", "administrator", "member"].includes(m.status) || (m.status === "restricted" && !!m.is_member);
   const tag: string | null = m.tag ?? m.custom_title ?? null;
   const kind = classifyTag(c, tag);
   const before = await getUser(c, uid);
@@ -477,7 +505,7 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   for (const s of all) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
 
   const head = [
-    `<b>${esc(board.title || "Sessions sign-up")}</b>`,
+    `<b>${esc(board.title || c.cfg.postTitle)}</b>`,
     `<i>Tap a session to sign up. ${perWeekText(c)}${cap(c.cfg.prioPlural)} have priority${c.lock ? `; the line-up is fixed ${c.lock / HOUR} hours before the start` : ""}.</i>`,
     "",
   ];
@@ -506,14 +534,23 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     const lines = [
       `<b>${esc(whenOf(c, s))}</b> · <b>${ins.length}/${s.capacity}</b> · ${esc(shortLevel(s.level) || "Session")}${s.coach ? ` with ${esc(s.coach)}` : ""}${place ? `, ${esc(place)}` : ""}`,
     ];
-    const link = (e: Entry) => `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
-    if (ins.length) lines.push(ins.map(link).join(", "));
-    if (res.length) lines.push(`<i>bench: ${res.map(link).join(", ")}</i>`);
+    // POST_NAMES: full — имя и фамилия со ссылкой на профиль, short — «Anna K.», none — только счётчик
+    const nm = (e: Entry) => {
+      if (c.cfg.postNames === "short") {
+        const [f, ...r] = e.name.split(/\s+/);
+        return esc(r.length ? `${f} ${r.join(" ")[0]}.` : f);
+      }
+      return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
+    };
+    if (c.cfg.postNames !== "none") {
+      if (ins.length) lines.push(ins.map(nm).join(", "));
+      if (res.length) lines.push(`<i>bench: ${res.map(nm).join(", ")}</i>`);
+    }
     lines.push("");
     const lvl = shortLevel(s.level);
     blocks.push({
       lines,
-      button: [{ text: `${ins.length >= s.capacity ? "⏳" : "🎾"} ${fmtButton(s.starts_at, c.tz)}${lvl ? " · " + lvl : ""} · ${count}`, callback_data: `b:${s.id}` }],
+      button: [{ text: `${ins.length >= s.capacity ? c.cfg.iconFull : c.cfg.iconOpen} ${fmtButton(s.starts_at, c.tz)}${lvl ? " · " + lvl : ""} · ${count}`, callback_data: `b:${s.id}` }],
     });
   }
   if (pastLines.length) {
@@ -745,7 +782,7 @@ async function onGroupTap(c: Ctx, cb: any, sid: number) {
   const user = await getUser(c, u.id);
   // Человек ещё ни разу не открывал бота: записываем через личку — он нажмёт Start,
   // и бот сможет сообщить ему о вытеснении, переходе из резерва и напомнить о тренировке.
-  if (!user?.dm_ok || !user?.kind) return c.tg.answer(cb.id, { url: await c.botLink(`s_${sid}`) });
+  if ((c.cfg.requireBotStart && !user?.dm_ok) || !user?.kind) return c.tg.answer(cb.id, { url: await c.botLink(`s_${sid}`) });
 
   const other = await weekSignup(c, u.id, s.week, 0, sid);
   if (other?.id === sid) {
@@ -965,7 +1002,7 @@ export async function addSession(c: Ctx, when: number, level: string | null, coa
       `INSERT INTO sessions(starts_at,week,level,coach,location,capacity,status,created_at)
        VALUES(?,?,?,?,?,?,'open',?) RETURNING id`,
     )
-    .bind(when, weekKey(when, c.tz), level, coach, location, cap, Date.now())
+    .bind(when, weekKey(when, c.tz, c.cfg.weekStart), level, coach, location, cap, Date.now())
     .first<{ id: number }>();
   return { id: r!.id, dup: false };
 }
@@ -1015,9 +1052,9 @@ export async function opCreateWeeks(c: Ctx, base: number, n: number) {
   const tpl = (await getTemplate(c)).split("\n").map((l) => parseTemplateLine(l, c.defaultCap)).filter(Boolean) as NonNullable<ReturnType<typeof parseTemplateLine>>[];
   const out: string[] = [];
   for (let i = 0; i < n; i++) {
-    const monday = weekKey(base + i * 7 * 24 * HOUR, c.tz);
+    const first = weekKey(base + i * 7 * 24 * HOUR, c.tz, c.cfg.weekStart);
     for (const t of tpl) {
-      const when = weekdayTime(monday, t.day, t.hh, t.mm, c.tz);
+      const when = weekdayTime(first, t.day, t.hh, t.mm, c.tz, c.cfg.weekStart);
       const r = await addSession(c, when, t.level, t.coach, t.location, t.cap);
       out.push(`#${r.id} ${fmt(when, c.tz)} · ${t.level ?? ""}${r.dup ? " (already existed)" : ""}`);
     }
@@ -1085,7 +1122,7 @@ export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
     location: e.location !== undefined ? e.location || null : s.location,
     capacity: e.capacity && e.capacity >= 1 ? e.capacity : s.capacity,
   };
-  next.week = weekKey(next.starts_at, c.tz);
+  next.week = weekKey(next.starts_at, c.tz, c.cfg.weekStart);
   const timeChanged = next.starts_at !== s.starts_at;
   const infoChanged = timeChanged || next.level !== s.level || next.coach !== s.coach || next.location !== s.location;
   if (!infoChanged && next.capacity === s.capacity) return { ok: true, msg: "Nothing changed." };
@@ -1368,8 +1405,8 @@ async function onMessage(c: Ctx, msg: any) {
           titleArgs = args.slice(2);
         }
       }
-      const title = titleArgs.join(" ") || "Sessions sign-up";
-      if (await opPublish(c, chat, title, from, to)) {
+      const title = titleArgs.join(" ") || c.cfg.postTitle;
+      if ((await opPublish(c, chat, title, from, to)) && c.cfg.postDeleteCommand) {
         await c.tg.call("deleteMessage", { chat_id: chat, message_id: msg.message_id }); // если у бота есть права
       }
       return;
@@ -1395,22 +1432,26 @@ async function cron(c: Ctx) {
     const candidates = (
       await c.db
         .prepare(
-          `SELECT b.id AS bid, b.user_id AS uid, s.* FROM bookings b JOIN sessions s ON s.id=b.session_id
-           WHERE b.status='active' AND b.state='in' AND b.reminded=0 AND s.status='open' AND s.starts_at > ?1 AND s.starts_at <= ?2
+          `SELECT b.id AS bid, b.user_id AS uid, b.state AS bstate, s.* FROM bookings b JOIN sessions s ON s.id=b.session_id
+           WHERE b.status='active' AND (b.state='in' OR (?3 = 1 AND b.state='reserve')) AND b.reminded=0
+             AND s.status='open' AND s.starts_at > ?1 AND s.starts_at <= ?2
            ORDER BY s.starts_at LIMIT 200`,
         )
-        .bind(now, now + (hours + 14) * HOUR)
-        .all<Session & { bid: number; uid: number }>()
+        .bind(now, now + (hours + 14) * HOUR, c.cfg.remindBench ? 1 : 0)
+        .all<Session & { bid: number; uid: number; bstate: string }>()
     ).results;
     const due = candidates.filter((r) => remindAt(c, r.starts_at, hours) <= now).slice(0, c.cfg.remindBatch);
     for (const r of due) {
       await c.db.prepare(`UPDATE bookings SET reminded=1 WHERE id=?`).bind(r.bid).run();
       const when = localDate(r.starts_at, c.tz) === localDate(now, c.tz) ? "today" : "tomorrow";
+      const where = `${esc(whatOf(r))}${r.location ? `, ${esc(r.location)}` : ""}`;
       await dm(
         c,
         r.uid,
-        `⏰ <b>You're playing ${when} at ${esc(timeOf(c, r))}</b>\n${esc(whatOf(r))}${r.location ? `, ${esc(r.location)}` : ""}\n\nCan't make it? Cancel so the next person on the bench gets your spot.`,
-        await sessionKb(c, r.bid),
+        r.bstate === "reserve"
+          ? `⏰ <b>You're on the bench for ${when} at ${esc(timeOf(c, r))}</b>\n${where}\n\nIf a spot opens, you'll move in automatically and get a message. Not coming anyway? Leave the bench.`
+          : `⏰ <b>You're playing ${when} at ${esc(timeOf(c, r))}</b>\n${where}\n\nCan't make it? Cancel so the next person on the bench gets your spot.`,
+        await sessionKb(c, r.bid, r.bstate === "reserve"),
       );
     }
   }

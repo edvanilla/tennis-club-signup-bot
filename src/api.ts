@@ -4,7 +4,7 @@
 import APP_HTML from "./app.html";
 import FONT_600 from "./fonts/barlow-condensed-latin-600-normal.woff2";
 import FONT_700 from "./fonts/barlow-condensed-latin-700-normal.woff2";
-import { fmtParts, parseLocal, dayStart } from "./time";
+import { fmtParts, parseLocal, dayStart, weekKey } from "./time";
 import {
   Ctx,
   HOUR,
@@ -21,6 +21,7 @@ import {
   weekSignup,
   getSession,
   getTemplate,
+  parseTemplateLine,
   groupId,
   opCancel,
   opCreateWeeks,
@@ -149,18 +150,29 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
       otherTags: c.cfg.otherTags.split(",").map((x) => x.trim()).filter(Boolean),
       defaultCap: c.defaultCap,
       maxWeeks: c.cfg.maxWeeks,
+      defaultWeeks: Math.min(c.cfg.defaultWeeks, c.cfg.maxWeeks),
+      postTitle: c.cfg.postTitle,
       colorCourt: c.cfg.colorCourt,
       colorMark: c.cfg.colorMark,
     },
     sessions: out,
+    // недели считаются в часовом поясе клуба и с его днём начала недели (WEEK_START)
+    weeks: {
+      current: weekKey(now, c.tz, c.cfg.weekStart),
+      next: weekKey(now + 7 * 24 * HOUR, c.tz, c.cfg.weekStart),
+    },
   };
 
   if (isAdmin) {
     const users = (
       await c.db.prepare(`SELECT id, name, username, tag, kind FROM users ORDER BY kind DESC, name`).all<{ id: number; name: string; username: string | null; tag: string | null; kind: string | null }>()
     ).results;
+    const tpl = await getTemplate(c);
+    const firstLine = tpl.split("\n").map((l) => parseTemplateLine(l, c.defaultCap)).find(Boolean);
     state.admin = {
-      template: await getTemplate(c),
+      template: tpl,
+      // умолчание для разовой сессии — время первой строки шаблона
+      defaultTime: firstLine ? `${String(firstLine.hh).padStart(2, "0")}:${String(firstLine.mm).padStart(2, "0")}` : "19:00",
       groupKnown: !!(await groupId(c)),
       people: await Promise.all(users.map(async (u) => ({ ...u, photo: await photo(u.id) }))),
     };
@@ -308,7 +320,7 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
     case "publish": {
       const gid = await groupId(c);
       if (!gid) return reply(false, "The bot doesn't know the club group yet: send /post once in the group, or set GROUP_ID.");
-      const ok = await opPublish(c, gid, String(body.title || "Sessions sign-up"));
+      const ok = await opPublish(c, gid, String(body.title || c.cfg.postTitle));
       return reply(ok, ok ? "Posted in the group. Pin the message there." : "Couldn't post — is the bot still in the group?");
     }
     case "export": {

@@ -4,7 +4,7 @@
   "description": "Telegram bot and mini app for tennis club session sign-ups (Cloudflare Workers + D1)",
   "scripts": {
     "deploy": "wrangler deploy",
-    "db:init": "wrangler d1 execute tennis-booking --remote --file schema.sql",
+    "db:init": "wrangler d1 execute DB --remote --file schema.sql",
     "check": "tsc"
   },
   "keywords": [],

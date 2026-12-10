@@ -35,12 +35,13 @@ export function localToUtc(y: number, m: number, d: number, hh: number, mm: numb
 }
 
 /** Понедельник недели (локально), формат YYYY-MM-DD */
-export function weekKey(ms: number, tz: string): string {
+/** Первый день недели (локальная дата YYYY-MM-DD). start — день начала недели: 0 = вс, 1 = пн, … 6 = сб */
+export function weekKey(ms: number, tz: string, start = 1): string {
   const p = parts(ms, tz);
   const day = Date.UTC(p.year, p.month - 1, p.day);
   const dow = new Date(day).getUTCDay(); // 0 = вс
-  const monday = day - ((dow + 6) % 7) * DAY;
-  return new Date(monday).toISOString().slice(0, 10);
+  const first = day - ((dow - start + 7) % 7) * DAY;
+  return new Date(first).toISOString().slice(0, 10);
 }
 
 /** «2 Dec (Wed) 19:00» */
@@ -96,10 +97,11 @@ export function parseLocal(s: string, tz: string, now = Date.now()): number | nu
   return ms;
 }
 
-/** Понедельник недели (YYYY-MM-DD) + день недели (0 = пн) + время → мс UTC */
-export function weekdayTime(monday: string, dayIdx: number, hh: number, mm: number, tz: string): number {
-  const [y, m, d] = monday.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d) + dayIdx * DAY);
+/** Начало недели (YYYY-MM-DD) + день недели (0 = пн … 6 = вс) + время → мс UTC. start — как в weekKey */
+export function weekdayTime(weekStart: string, dayIdx: number, hh: number, mm: number, tz: string, start = 1): number {
+  const [y, m, d] = weekStart.split("-").map(Number);
+  const offset = (dayIdx - ((start + 6) % 7) + 7) % 7;
+  const dt = new Date(Date.UTC(y, m - 1, d) + offset * DAY);
   return localToUtc(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate(), hh, mm, tz);
 }
 

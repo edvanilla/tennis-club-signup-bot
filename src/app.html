@@ -222,10 +222,9 @@
   // ───────── недели ─────────
   const weekStart = (w) => new Date(w + "T12:00:00Z");
   const fmtDay = (d) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
-  const mondayOf = (t) => { const d = new Date(t); const day = (d.getDay() + 6) % 7; d.setDate(d.getDate() - day); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
   function weekName(w) {
-    if (w === mondayOf(Date.now())) return "This week";
-    if (w === mondayOf(Date.now() + 7 * 864e5)) return "Next week";
+    if (w === S.weeks.current) return "This week";
+    if (w === S.weeks.next) return "Next week";
     const a = weekStart(w), b = new Date(a.getTime() + 6 * 864e5);
     return a.getUTCMonth() === b.getUTCMonth()
       ? `${a.getUTCDate()}–${b.getUTCDate()} ${b.toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" })}`
@@ -358,10 +357,6 @@
   }
 
   // ───────── управление (club admin) ─────────
-  function nextMonday() {
-    const d = new Date(); const add = ((8 - d.getDay()) % 7) || 7; d.setDate(d.getDate() + add);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  }
 
   function viewAdmin() {
     const A = S.admin;
@@ -370,8 +365,8 @@
       <div class="h2">Schedule</div>
       <div class="card">
         <div class="grid2">
-          <div class="field" style="margin-top:0"><label>From the week of</label><input type="date" id="w-date" value="${nextMonday()}"></div>
-          <div class="field" style="margin-top:0"><label>For</label><select id="w-n">${Array.from({ length: S.club.maxWeeks }, (_, i) => i + 1).map((n) => `<option value="${n}" ${n === 4 ? "selected" : ""}>${n} week${n > 1 ? "s" : ""}</option>`).join("")}</select></div>
+          <div class="field" style="margin-top:0"><label>From the week of</label><input type="date" id="w-date" value="${S.weeks.next}"></div>
+          <div class="field" style="margin-top:0"><label>For</label><select id="w-n">${Array.from({ length: S.club.maxWeeks }, (_, i) => i + 1).map((n) => `<option value="${n}" ${n === S.club.defaultWeeks ? "selected" : ""}>${n} week${n > 1 ? "s" : ""}</option>`).join("")}</select></div>
         </div>
         <div class="actions"><button class="btn wide" data-a="a-week">Create sessions from template</button></div>
         <details style="margin-top:12px"><summary class="link" style="cursor:pointer">Edit weekly template</summary>
@@ -383,7 +378,7 @@
         <div class="day" style="font-size:20px">One-off session</div>
         <div class="grid2">
           <div class="field"><label>Date</label><input type="date" id="o-date"></div>
-          <div class="field"><label>Time</label><input type="time" id="o-time" value="19:00"></div>
+          <div class="field"><label>Time</label><input type="time" id="o-time" value="${esc(A.defaultTime)}"></div>
           <div class="field"><label>Level</label><input id="o-level" placeholder="e.g. Beginners"></div>
           <div class="field"><label>Coach</label><input id="o-coach" placeholder="Coach"></div>
           <div class="field"><label>Place</label><input id="o-loc" placeholder="Court"></div>
@@ -394,7 +389,7 @@
 
       <div class="h2">Club group</div>
       <div class="card">
-        <div class="field" style="margin-top:0"><label>Title of the sign-up post</label><input id="p-title" value="${esc(new Date().toLocaleDateString("en-GB", { month: "long" }))} sessions"></div>
+        <div class="field" style="margin-top:0"><label>Title of the sign-up post</label><input id="p-title" value="${esc(S.club.postTitle)}"></div>
         <div class="actions">
           <button class="btn wide" data-a="a-publish" ${A.groupKnown ? "" : "disabled"}>Post to the group</button>
           <button class="btn quiet" data-a="a-export">Export CSV</button>
