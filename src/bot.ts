@@ -527,7 +527,11 @@ export async function statusOf(c: Ctx, sid: number, uid: number) {
 function statusText(c: Ctx, s: Session, e: Entry, short = false) {
   if (e.state === "in") return `✅ You're playing\n${describe(c, s)}`;
   if (short) return `📝 You're #${e.pos} on the bench for ${whenOf(c, s)}. You'll move in automatically if a spot opens.`;
-  return `📝 You're #${e.pos} on the bench\n${describe(c, s)}\n\n${cap(c.cfg.prioPlural)} have priority when a session is full. You'll move in automatically if a spot opens.`;
+  const locked = s.starts_at - Date.now() <= c.lock;
+  const why = locked
+    ? `The line-up is fixed ${hoursText(c.lock / HOUR)} before the start, so nobody is moved to the bench now.`
+    : `${cap(c.cfg.prioPlural)} have priority when a session is full.`;
+  return `📝 You're #${e.pos} on the bench\n${describe(c, s)}\n\n${why} You'll move in automatically if a spot opens.`;
 }
 
 /** Записать человека на сессию (статус сотрудник/Family уже известен) */
