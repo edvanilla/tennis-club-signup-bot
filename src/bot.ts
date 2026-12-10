@@ -1144,7 +1144,7 @@ export async function opAddLines(c: Ctx, lines: string[]) {
     }
     const [, level = null, coach = null, location = null] = p;
     const r = await addSession(c, when, level || null, coach || null, location || null, cap);
-    ok.push(`#${r.id} ${fmt(when, c.tz)} · ${[level, coach, location].filter(Boolean).join(" · ")} · ${cap} spots${r.dup ? " (already existed)" : ""}`);
+    ok.push(`#${r.id} ${fmt(when, c.tz)} · ${[level, coach, location].filter(Boolean).join(" · ")} · ${cap === 1 ? "1 spot" : `${cap} spots`}${r.dup ? " (already existed)" : ""}`);
   }
   await refreshBoards(c);
   return { ok, bad };
