@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Tennis Club</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  @font-face { font-family: "Board"; src: url("/api/font-600.woff2") format("woff2"); font-weight: 600; font-display: swap; }
+  @font-face { font-family: "Board"; src: url("/api/font-700.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+
+  :root {
+    /* хром — из темы Telegram, чтобы приложение выглядело родным в светлой и тёмной теме */
+    --bg: var(--tg-theme-secondary-bg-color, #efeff3);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
+    --text: var(--tg-theme-text-color, #111418);
+    --hint: var(--tg-theme-hint-color, #8a9099);
+    --accent: var(--tg-theme-button-color, #2f7d4a);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --danger: var(--tg-theme-destructive-text-color, #d93a3a);
+    --soft: color-mix(in srgb, var(--hint) 13%, transparent);
+    --sep: color-mix(in srgb, var(--hint) 24%, transparent);
+    /* свои цвета клуба: трава корта и мяч */
+    --grass: #3f8a52;
+    --grass-2: #4a9a5e;
+    --line: rgba(255, 255, 255, .85);
+    --ball: #d7f23c;
+    --ball-ink: #1f2a05;
+    --bench: #b8915a;
+    --board: "Board", "Barlow Condensed", "Roboto Condensed", "Arial Narrow", system-ui, sans-serif;
+  }
+  .dark { --grass: #2c6a3e; --grass-2: #337448; --line: rgba(255, 255, 255, .7); --bench: #d2ab72; }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body { font: 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; padding-bottom: calc(32px + env(safe-area-inset-bottom)); }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; padding: 0; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input, textarea, select { font: inherit; color: var(--text); background: var(--soft); border: 0; border-radius: 10px; padding: 10px 12px; width: 100%; outline: none; }
+  textarea { font-size: 13px; line-height: 1.5; min-height: 100px; resize: vertical; }
+
+  /* ── шапка: вкладки и недели ── */
+  .top { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 10px 14px 6px; }
+  .tabs { display: flex; gap: 18px; align-items: baseline; }
+  .tab { font-family: var(--board); font-weight: 700; font-size: 22px; letter-spacing: .01em; color: var(--hint); padding: 2px 0 4px; border-bottom: 2px solid transparent; }
+  .tab.on { color: var(--text); border-color: var(--text); }
+  .tab .n { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-left: 4px; padding: 0 5px; border-radius: 9px; background: var(--ball); color: var(--ball-ink); font: 700 12px/1 -apple-system, system-ui, sans-serif; vertical-align: 3px; }
+  .weeks { display: flex; gap: 6px; overflow-x: auto; margin: 10px -14px 0; padding: 0 14px 4px; scrollbar-width: none; }
+  .weeks::-webkit-scrollbar { display: none; }
+  .wk { flex: none; position: relative; padding: 7px 13px; border-radius: 999px; background: var(--soft); font-size: 14px; font-weight: 600; color: var(--text); white-space: nowrap; }
+  .wk.on { background: var(--text); color: var(--bg); }
+  .wk .dot { position: absolute; top: 3px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--ball); box-shadow: 0 0 0 1.5px var(--bg); }
+
+  .wrap { padding: 6px 12px 0; }
+  .card { background: var(--card); border-radius: 18px; padding: 14px 14px 12px; margin-bottom: 12px; }
+  .card.dim { opacity: .55; }
+
+  /* ── шапка сессии ── */
+  .head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .day { font-family: var(--board); font-weight: 700; font-size: 24px; line-height: 1; letter-spacing: .005em; }
+  .what { margin-top: 5px; font-size: 14px; color: var(--hint); }
+  .what b { color: var(--text); font-weight: 600; }
+  .time { font-family: var(--board); font-weight: 700; font-size: 34px; line-height: .9; font-variant-numeric: tabular-nums; }
+
+  /* ── корт: спокойная версия — лёгкий оттенок травы, только сетка, игроки в ряд ── */
+  .court { position: relative; margin-top: 12px; display: flex; align-items: stretch; border-radius: 12px; padding: 10px 6px 8px;
+    background: color-mix(in srgb, var(--grass) 11%, var(--card)); }
+  .dark .court { background: color-mix(in srgb, var(--grass) 24%, var(--card)); }
+  .court .net { flex: none; width: 0; margin: 2px 4px; border-left: 2px dotted color-mix(in srgb, var(--grass) 55%, transparent); }
+  .side { flex: 1; display: flex; justify-content: space-evenly; align-items: flex-start; }
+  .spot { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; width: 64px; }
+  .spot .nm { max-width: 64px; font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .spot .nm.me { font-weight: 700; }
+  .open { width: 34px; height: 34px; border-radius: 50%; border: 1.5px dashed color-mix(in srgb, var(--hint) 70%, transparent); }
+  .spot .nm.free { color: var(--hint); }
+  .court.c5 .spot, .court.c6 .spot { width: 44px; }
+  .court.c5 .spot .av, .court.c6 .spot .av, .court.c5 .open, .court.c6 .open { width: 28px; height: 28px; }
+  .court.c5 .nm, .court.c6 .nm { font-size: 11px; max-width: 44px; }
+  .court.big { flex-wrap: wrap; }
+  .court.big .side { flex-wrap: wrap; gap: 8px 0; }
+
+  .av { position: relative; flex: none; width: 34px; height: 34px; border-radius: 50%; overflow: hidden; display: inline-grid; place-items: center; color: #fff; font-size: 12px; font-weight: 700; }
+  .av img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .av.me { box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--ball); }
+  .av.sm { width: 26px; height: 26px; font-size: 10px; box-shadow: 0 0 0 2px var(--card); }
+  .av.sm.me { box-shadow: 0 0 0 2px var(--card), 0 0 0 3.5px var(--ball); }
+  .drop { animation: drop .45s cubic-bezier(.2,.9,.3,1.3); }
+  @keyframes drop { from { transform: translateY(-14px) scale(.6); opacity: 0; } to { transform: none; opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .drop { animation: none; } }
+
+  /* ── скамейка (резерв) ── */
+  .bench { display: flex; align-items: center; gap: 10px; margin-top: 8px; padding: 6px 10px; border-radius: 10px; background: color-mix(in srgb, var(--bench) 16%, transparent); font-size: 13px; }
+  .bench .lbl { color: var(--text); font-weight: 600; }
+  .bench .who { display: flex; gap: 10px; flex-wrap: wrap; }
+  .bench .p { display: flex; align-items: center; gap: 5px; color: var(--text); }
+  .bench .p i { font-style: normal; color: var(--hint); font-size: 12px; }
+
+  /* ── нижняя строка карточки ── */
+  .foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+  .note { flex: 1; font-size: 13px; color: var(--hint); }
+  .note.in { color: var(--text); font-weight: 600; }
+  .note.res { color: var(--text); }
+  .note .ball { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--ball); margin-right: 6px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.15); }
+  .btn { flex: none; min-width: 104px; padding: 10px 16px; border-radius: 12px; background: var(--accent); color: var(--accent-text); font-weight: 600; font-size: 15px; text-align: center; }
+  .btn.quiet { background: var(--soft); color: var(--text); }
+  .btn.bad { background: var(--soft); color: var(--danger); }
+  .btn.wide { flex: 1; }
+  .btn:disabled { opacity: .45; }
+  .link { color: var(--accent); font-weight: 600; font-size: 14px; }
+  .link.bad { color: var(--danger); }
+
+  .h2 { font-family: var(--board); font-weight: 700; font-size: 20px; margin: 18px 4px 8px; }
+  .h2:first-child { margin-top: 6px; }
+  .hint { color: var(--hint); font-size: 13px; margin: 4px 4px 12px; }
+  .empty { text-align: center; color: var(--hint); padding: 48px 24px 32px; }
+  .empty b { display: block; color: var(--text); font-family: var(--board); font-size: 24px; margin-bottom: 6px; }
+  .banner { background: var(--card); border-radius: 14px; padding: 12px 14px; margin-bottom: 12px; font-size: 14px; }
+  .next { font-family: var(--board); font-weight: 700; font-size: 16px; color: var(--accent); margin-bottom: 6px; }
+
+  /* ── управление ── */
+  .field { margin-top: 10px; }
+  .field label { display: block; font-size: 12px; color: var(--hint); margin: 0 2px 4px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .stepper { display: flex; align-items: center; gap: 10px; font-family: var(--board); font-weight: 700; font-size: 20px; }
+  .stepper button { width: 32px; height: 32px; border-radius: 10px; background: var(--soft); font-size: 18px; line-height: 1; }
+  .person { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--sep); }
+  .person:first-child { border-top: 0; }
+  .person .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag { font-size: 12px; color: var(--hint); }
+  .res-tag { font-size: 12px; font-weight: 600; color: var(--bench); }
+  .x { color: var(--hint); font-size: 20px; line-height: 1; padding: 0 4px; }
+  .actions { display: flex; gap: 8px; margin-top: 12px; }
+  details summary { list-style: none; } details summary::-webkit-details-marker { display: none; }
+
+  /* ── всплывающие ── */
+  .toast { position: fixed; left: 12px; right: 12px; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 20; background: rgba(28,30,33,.95); color: #fff; padding: 12px 14px; border-radius: 14px; font-size: 14px; white-space: pre-line; transform: translateY(calc(100% + 40px)); visibility: hidden; transition: transform .25s ease, visibility .25s; }
+  .toast.show { transform: none; visibility: visible; }
+  .sheet-bg { position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.4); display: flex; align-items: flex-end; }
+  .sheet { background: var(--card); width: 100%; max-height: 86vh; overflow: auto; border-radius: 20px 20px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom)); }
+  .sheet h3 { margin: 0; font-family: var(--board); font-size: 24px; }
+  .sheet p { color: var(--hint); margin: 6px 0 12px; font-size: 14px; }
+  .pick { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; margin-bottom: 8px; padding: 11px 14px; border-radius: 12px; background: var(--soft); text-align: left; }
+  .pick b { font-family: var(--board); font-size: 19px; display: block; }
+  .pick .tag { display: block; }
+  .pick .side-n { flex: none; font-size: 13px; font-weight: 600; }
+  .spin { text-align: center; color: var(--hint); padding: 80px 0; }
+</style>
+</head>
+<body>
+<div id="root"><div class="spin">Loading…</div></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  // initData: от Telegram; при открытии в браузере для проверки — из #tgWebAppData=…
+  const initData = (tg && tg.initData) || new URLSearchParams(location.hash.slice(1)).get("tgWebAppData") || "";
+  if (tg) {
+    tg.ready(); tg.expand();
+    try { tg.setHeaderColor("secondary_bg_color"); tg.setBackgroundColor("secondary_bg_color"); } catch (e) {}
+  }
+  const isDark = () => (tg && tg.colorScheme === "dark") || document.documentElement.dataset.theme === "dark";
+
+  let S = null;            // состояние с сервера
+  let tab = "sessions";
+  let week = null;         // выбранная неделя на вкладке Sessions
+  let dropFor = null;      // id сессии, где показать «выход на корт»
+  let busy = false;
+
+  const $root = document.getElementById("root");
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  const haptic = (t) => { try { tg && tg.HapticFeedback.notificationOccurred(t); } catch (e) {} };
+  const confirmBox = (msg) => new Promise((res) => (tg && tg.showConfirm ? tg.showConfirm(msg, res) : res(confirm(msg))));
+  const first = (n) => String(n || "").split(/\s+/)[0];
+
+  let toastTimer;
+  function toast(msg) {
+    if (!msg) return;
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 3600);
+  }
+
+  async function api(path, body) {
+    const r = await fetch("/api/" + path, {
+      method: body ? "POST" : "GET",
+      headers: { "x-init-data": initData, "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (r.status === 401) throw new Error("auth");
+    return r.json();
+  }
+
+  async function act(path, body, { quiet = false, msg } = {}) {
+    if (busy) return null;
+    busy = true;
+    try {
+      const r = await api(path, body);
+      if (r.state) S = r.state;
+      if (!quiet) toast(msg && r.ok ? msg : r.msg);
+      haptic(r.ok === false ? "error" : "success");
+      render();
+      return r;
+    } catch (e) {
+      toast("Couldn't reach the club bot. Check your connection and try again.");
+      return null;
+    } finally {
+      busy = false;
+    }
+  }
+
+  // ───────── аватарки ─────────
+  const COLORS = ["#d9776f", "#6fae63", "#5b9bd5", "#9a86d8", "#e07aa8", "#58b3b5", "#e39a5c"];
+  const initials = (n) => String(n || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+  const av = (p, cls = "") =>
+    `<span class="av ${cls}" style="background:${COLORS[Math.abs(p.uid ?? p.id ?? 0) % COLORS.length]}">${esc(initials(p.name))}` +
+    `<img src="${esc(p.photo)}" alt="" loading="lazy" onerror="this.remove()"></span>`;
+
+  // ───────── недели ─────────
+  const weekStart = (w) => new Date(w + "T12:00:00Z");
+  const fmtDay = (d) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+  const mondayOf = (t) => { const d = new Date(t); const day = (d.getDay() + 6) % 7; d.setDate(d.getDate() - day); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+  function weekName(w) {
+    if (w === mondayOf(Date.now())) return "This week";
+    if (w === mondayOf(Date.now() + 7 * 864e5)) return "Next week";
+    const a = weekStart(w), b = new Date(a.getTime() + 6 * 864e5);
+    return a.getUTCMonth() === b.getUTCMonth()
+      ? `${a.getUTCDate()}–${b.getUTCDate()} ${b.toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" })}`
+      : `${fmtDay(a)} – ${fmtDay(b)}`;
+  }
+  const weeks = () => [...new Set(S.sessions.map((s) => s.week))];
+  // мои записи по неделям
+  function myByWeek() {
+    const m = {};
+    for (const s of S.sessions) if (s.mine && !s.cancelled) (m[s.week] = m[s.week] || []).push(s);
+    return m;
+  }
+  // недели, где лимит записей (MAX_PER_WEEK) исчерпан → самая ранняя запись, её предложим перенести
+  function myWeeks() {
+    const max = S.rules.maxPerWeek, by = myByWeek(), m = {};
+    for (const w in by) if (max > 0 && by[w].length >= max) m[w] = by[w][0];
+    return m;
+  }
+  const weekRule = () => (S.rules.maxPerWeek === 1 ? "it's one per week" : `it's ${S.rules.maxPerWeek} per week`);
+
+  // ───────── корт ─────────
+  const openSpot = `<div class="spot"><span class="open"></span><span class="nm free">open</span></div>`;
+  function court(s) {
+    const cap = s.capacity;
+    if (cap > 6) {
+      const cells = [...s.in.map((p) => spot(p, s)), ...Array.from({ length: cap - s.in.length }, () => openSpot)];
+      return `<div class="court big" role="img" aria-label="${s.in.length} of ${cap} spots taken"><div class="side">${cells.join("")}</div></div>`;
+    }
+    // половина мест слева от сетки, половина справа; свободные — в конце, читается слева направо
+    const cells = Array.from({ length: cap }, (_, i) => (i < s.in.length ? spot(s.in[i], s) : openSpot));
+    const half = Math.ceil(cap / 2);
+    const L = cells.slice(0, half), R = cells.slice(half);
+    return `<div class="court c${cap}" role="img" aria-label="${s.in.length} of ${cap} spots taken">
+      <div class="side l">${L.join("")}</div><div class="net"></div><div class="side r">${R.join("")}</div>
+    </div>`;
+  }
+  function spot(p, s) {
+    const me = p.uid === S.me.id;
+    const cls = (me ? "me" : "") + (me && dropFor === s.id ? " drop" : "");
+    return `<div class="spot">${av(p, cls)}<span class="nm${me ? " me" : ""}">${me ? "You" : esc(first(p.name))}</span></div>`;
+  }
+  function bench(s) {
+    if (!s.reserve.length) return "";
+    return `<div class="bench"><span class="lbl">Bench</span><div class="who">${s.reserve
+      .map((p, i) => `<span class="p">${av(p, "sm" + (p.uid === S.me.id ? " me" : ""))}${p.uid === S.me.id ? "You" : esc(first(p.name))}<i>#${i + 1}</i></span>`)
+      .join("")}</div></div>`;
+  }
+
+  function what(s) {
+    const lvl = s.level ? `<b>${esc(s.level)}</b>` : "Session";
+    return `${lvl}${s.coach ? ` with ${esc(s.coach)}` : ""}${s.location ? `<br>${esc(s.location)}` : ""}`;
+  }
+
+  // ───────── карточка сессии ─────────
+  function sessionCard(s, mw) {
+    const full = s.in.length >= s.capacity;
+    const left = s.capacity - s.in.length;
+    const other = mw[s.week] && !s.mine ? mw[s.week] : null;
+
+    let note = "", btn = "";
+    if (s.cancelled) note = `<span class="note">This session is cancelled</span>`;
+    else if (s.past) note = `<span class="note">In progress</span>`;
+    else {
+      if (s.mine && s.mine.state === "in") note = `<span class="note in"><span class="ball"></span>You're playing</span>`;
+      else if (s.mine) note = `<span class="note res">You're #${s.mine.pos} on the bench. You'll move onto the court if a spot opens.</span>`;
+      else if (full) note = `<span class="note">Full${s.reserve.length ? `, ${s.reserve.length} on the bench` : ""}${s.locked ? ". Line-up fixed" : ""}</span>`;
+      else note = `<span class="note">${left === 1 ? "1 spot left" : `${left} spots left`}${s.locked ? ". Line-up fixed" : ""}</span>`;
+
+      if (!S.me.member) btn = "";
+      else if (s.mine) btn = `<button class="btn bad" data-a="cancel" data-bid="${s.mine.bid}" data-what="${esc(s.day + " at " + s.time)}">${s.mine.state === "in" ? "Cancel" : "Leave bench"}</button>`;
+      else if (other) btn = `<button class="btn quiet" data-a="move" data-bid="${other.mine.bid}" data-sid="${s.id}" data-full="${full ? 1 : ""}" data-from="${esc(other.day + " at " + other.time)}">Move here</button>`;
+      else btn = `<button class="btn${full ? " quiet" : ""}" data-a="signup" data-sid="${s.id}">${full ? "Join bench" : "Sign up"}</button>`;
+    }
+
+    return `<article class="card ${s.cancelled || s.past ? "dim" : ""}" id="s${s.id}">
+      <div class="head">
+        <div><div class="day">${esc(s.day)}</div><div class="what">${what(s)}</div></div>
+        <div class="time">${esc(s.time)}</div>
+      </div>
+      ${s.cancelled ? "" : court(s) + bench(s)}
+      <div class="foot">${note}${btn}</div>
+    </article>`;
+  }
+
+  function viewSessions() {
+    const mw = myWeeks();
+    const ws = weeks();
+    if (!ws.length) return `<div class="wrap"><div class="empty"><b>No sessions yet</b>${S.me.isAdmin ? "Create them in Manage." : "The club admin hasn't scheduled any sessions yet."}</div></div>`;
+    if (!week || !ws.includes(week)) week = ws[0];
+    const list = S.sessions.filter((s) => s.week === week);
+    let html = `<div class="wrap">`;
+    if (!S.me.member) html += `<div class="banner">Sign-up is open to members of the ${esc(S.club.name)} group.</div>`;
+    html += list.map((s) => sessionCard(s, mw)).join("");
+    html += `<p class="hint">${esc(S.rules.priority)}${S.rules.lockHours ? ` The line-up is fixed ${S.rules.lockHours} hours before the start.` : ""}</p></div>`;
+    return html;
+  }
+
+  function weekStrip() {
+    const mw = myByWeek();
+    return `<div class="weeks" role="tablist">${weeks().map((w) =>
+      `<button class="wk ${w === week ? "on" : ""}" data-a="week" data-w="${w}" role="tab" aria-selected="${w === week}">${esc(weekName(w))}${mw[w] ? `<span class="dot" aria-label="You're signed up this week"></span>` : ""}</button>`).join("")}</div>`;
+  }
+
+  // ───────── мои записи ─────────
+  function until(ms) {
+    const now = new Date(), d = new Date(ms);
+    const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+    if (days <= 0) { const h = Math.round((ms - now) / 36e5); return h <= 1 ? "Starting soon" : `Today, in ${h} hours`; }
+    if (days === 1) return "Tomorrow";
+    return `In ${days} days`;
+  }
+
+  function viewMine() {
+    const mine = S.sessions.filter((s) => s.mine && !s.past && !s.cancelled);
+    if (!mine.length) return `<div class="wrap"><div class="empty"><b>No sessions booked</b>Pick a session for this week or next.<br><br><button class="btn" data-a="tab" data-t="sessions">See sessions</button></div></div>`;
+    return `<div class="wrap">` + mine.map((s, i) => `
+      <article class="card">
+        <div class="next">${i === 0 ? "Next up: " : ""}${until(s.start)}</div>
+        <div class="head">
+          <div><div class="day">${esc(s.day)}</div><div class="what">${what(s)}</div></div>
+          <div class="time">${esc(s.time)}</div>
+        </div>
+        ${court(s)}${bench(s)}
+        <div class="foot">
+          ${s.mine.state === "in" ? `<span class="note in"><span class="ball"></span>You're playing</span>` : `<span class="note res">#${s.mine.pos} on the bench</span>`}
+          <button class="btn quiet" style="min-width:0" data-a="move-pick" data-bid="${s.mine.bid}" data-sid="${s.id}">Move</button>
+          <button class="btn bad" style="min-width:0" data-a="cancel" data-bid="${s.mine.bid}" data-what="${esc(s.day + " at " + s.time)}">Cancel</button>
+        </div>
+      </article>`).join("") + `</div>`;
+  }
+
+  // ───────── управление (club admin) ─────────
+  function nextMonday() {
+    const d = new Date(); const add = ((8 - d.getDay()) % 7) || 7; d.setDate(d.getDate() + add);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function viewAdmin() {
+    const A = S.admin;
+    const upcoming = S.sessions.filter((s) => !s.past);
+    let html = `<div class="wrap">
+      <div class="h2">Schedule</div>
+      <div class="card">
+        <div class="grid2">
+          <div class="field" style="margin-top:0"><label>From the week of</label><input type="date" id="w-date" value="${nextMonday()}"></div>
+          <div class="field" style="margin-top:0"><label>For</label><select id="w-n">${Array.from({ length: S.club.maxWeeks }, (_, i) => i + 1).map((n) => `<option value="${n}" ${n === 4 ? "selected" : ""}>${n} week${n > 1 ? "s" : ""}</option>`).join("")}</select></div>
+        </div>
+        <div class="actions"><button class="btn wide" data-a="a-week">Create sessions from template</button></div>
+        <details style="margin-top:12px"><summary class="link" style="cursor:pointer">Edit weekly template</summary>
+          <div class="field"><label>One session per line: day, time, level, coach, place, spots</label><textarea id="tpl">${esc(A.template)}</textarea></div>
+          <div class="actions"><button class="btn quiet wide" data-a="a-tpl">Save template</button></div>
+        </details>
+      </div>
+      <div class="card">
+        <div class="day" style="font-size:20px">One-off session</div>
+        <div class="grid2">
+          <div class="field"><label>Date</label><input type="date" id="o-date"></div>
+          <div class="field"><label>Time</label><input type="time" id="o-time" value="19:00"></div>
+          <div class="field"><label>Level</label><input id="o-level" placeholder="e.g. Beginners"></div>
+          <div class="field"><label>Coach</label><input id="o-coach" placeholder="Coach"></div>
+          <div class="field"><label>Place</label><input id="o-loc" placeholder="Court"></div>
+          <div class="field"><label>Spots</label><input id="o-cap" type="number" min="1" value="${S.club.defaultCap}"></div>
+        </div>
+        <div class="actions"><button class="btn quiet wide" data-a="a-add">Add session</button></div>
+      </div>
+
+      <div class="h2">Club group</div>
+      <div class="card">
+        <div class="field" style="margin-top:0"><label>Title of the sign-up post</label><input id="p-title" value="${esc(new Date().toLocaleDateString("en-GB", { month: "long" }))} sessions"></div>
+        <div class="actions">
+          <button class="btn wide" data-a="a-publish" ${A.groupKnown ? "" : "disabled"}>Post to the group</button>
+          <button class="btn quiet" data-a="a-export">Export CSV</button>
+        </div>
+        ${A.groupKnown ? "" : `<p class="hint" style="margin:10px 0 0">Send /post once in the club group so the bot knows which group to post to.</p>`}
+      </div>
+
+      <div class="h2">Line-ups</div>`;
+    if (!upcoming.length) html += `<p class="hint">No upcoming sessions. Create them under Schedule.</p>`;
+    for (const s of upcoming) {
+      const people = [...s.in.map((p) => ({ ...p, r: 0 })), ...s.reserve.map((p, i) => ({ ...p, r: i + 1 }))];
+      html += `<article class="card ${s.cancelled ? "dim" : ""}">
+        <div class="row">
+          <div><div class="day" style="font-size:20px">${esc(s.day)}, ${esc(s.time)}</div><div class="what">${what(s)}</div></div>
+          ${s.cancelled ? `<span class="tag">Cancelled</span>` : `<div class="stepper" aria-label="Spots"><button data-a="a-cap" data-sid="${s.id}" data-cap="${s.capacity - 1}" aria-label="One spot fewer">−</button><span>${s.capacity}</span><button data-a="a-cap" data-sid="${s.id}" data-cap="${s.capacity + 1}" aria-label="One spot more">+</button></div>`}
+        </div>
+        ${s.cancelled ? "" : `<div style="margin-top:8px">${people.map((p) => `<div class="person">${av(p, "sm")}<span class="grow">${esc(p.name)}${p.family ? ` <span class="tag">${esc(S.club.other)}</span>` : ""}</span>${p.r ? `<span class="res-tag">Bench #${p.r}</span>` : ""}<button class="x" data-a="a-rm" data-bid="${p.bid}" data-name="${esc(p.name)}" aria-label="Remove ${esc(p.name)}">×</button></div>`).join("") || `<p class="hint" style="margin:6px 0">Nobody signed up yet</p>`}</div>
+        <div class="actions" style="justify-content:space-between"><button class="link" data-a="a-edit" data-sid="${s.id}">Edit session</button><button class="link bad" data-a="a-cancel" data-sid="${s.id}" data-what="${esc(s.day + " at " + s.time)}">Cancel session</button></div>`}
+      </article>`;
+    }
+    html += `<div class="h2">Members (${A.people.length})</div><div class="card">` +
+      A.people.map((p) => `<div class="person">${av(p, "sm")}<span class="grow">${esc(p.name)}${p.username ? ` <span class="tag">@${esc(p.username)}</span>` : ""}</span>` +
+        `<span class="tag">${p.kind === "family" ? esc(S.club.other) : p.kind === "employee" ? esc(S.club.prio) : "Unknown"}</span></div>`).join("") +
+      `</div><p class="hint">${S.club.otherTags.length ? `Members tagged ${S.club.otherTags.slice(0, 3).map((t) => `“${esc(t)}”`).join(", ")}${S.club.otherTags.length > 3 ? " and similar" : ""} in the club group count as ${esc(S.club.other)}; everyone else counts as ${esc(S.club.prio)}. ` : ""}Change the tag in the group to change the status.</p></div>`;
+    return html;
+  }
+
+  // ───────── отрисовка ─────────
+  function applyClub() {
+    document.title = S.club.name;
+    const r = document.documentElement.style;
+    r.setProperty("--grass", S.club.colorCourt);
+    r.setProperty("--ball", S.club.colorMark);
+  }
+
+  function render() {
+    if (!S) return;
+    applyClub();
+    document.documentElement.classList.toggle("dark", isDark());
+    const mineCount = S.sessions.filter((s) => s.mine && !s.past && !s.cancelled).length;
+    const tabs = [["sessions", "Sessions"], ["mine", "My sessions"]];
+    if (S.me.isAdmin) tabs.push(["admin", "Manage"]);
+    if (!tabs.find((t) => t[0] === tab)) tab = "sessions";
+    if (tab === "sessions" && (!week || !weeks().includes(week))) week = weeks()[0];
+    const y = window.scrollY;
+    $root.innerHTML =
+      `<header class="top"><nav class="tabs" role="tablist">${tabs.map(([k, l]) =>
+        `<button class="tab ${tab === k ? "on" : ""}" data-a="tab" data-t="${k}" role="tab" aria-selected="${tab === k}">${l}${k === "mine" && mineCount ? `<span class="n">${mineCount}</span>` : ""}</button>`).join("")}</nav>` +
+      (tab === "sessions" && S.sessions.length ? weekStrip() : "") + `</header>` +
+      (tab === "sessions" ? viewSessions() : tab === "mine" ? viewMine() : viewAdmin());
+    window.scrollTo(0, y);
+    dropFor = null;
+    const on = document.querySelector(".wk.on");
+    if (on) on.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+
+  function sheet(html) {
+    return new Promise((res) => {
+      const bg = document.createElement("div");
+      bg.className = "sheet-bg";
+      bg.innerHTML = `<div class="sheet" role="dialog">${html}</div>`;
+      bg.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-v]");
+        if (!b && e.target !== bg) return;
+        const form = {};
+        bg.querySelectorAll("input,select,textarea").forEach((i) => (form[i.id] = i.value));
+        bg.remove();
+        res(b && b.dataset.v ? { v: b.dataset.v, form, full: b.dataset.full } : null);
+      });
+      document.body.appendChild(bg);
+    });
+  }
+
+  const kindSheet = () => sheet(`<h3>One quick question</h3><p>Are you ${esc(S.club.prio)} or ${esc(S.club.other)}? ${esc(S.club.prioPlural.charAt(0).toUpperCase() + S.club.prioPlural.slice(1))} have priority when a session is full.</p>
+    <div class="actions"><button class="btn wide" data-v="employee">${esc(S.club.prio)}</button><button class="btn quiet wide" data-v="family">${esc(S.club.other)}</button></div>`);
+
+  function movePicker(fromId) {
+    const from = S.sessions.find((x) => x.id === fromId);
+    const mw = myWeeks();
+    const targets = S.sessions.filter((s) => !s.past && !s.cancelled && s.id !== fromId && !s.mine && (s.week === from.week || !mw[s.week]));
+    let wk = "";
+    const rows = targets.map((t) => {
+      const full = t.in.length >= t.capacity;
+      const head = t.week !== wk ? `<div class="h2" style="margin:14px 2px 6px;font-size:17px">${esc(weekName(t.week))}</div>` : "";
+      wk = t.week;
+      return head + `<button class="pick" data-v="${t.id}" data-full="${full ? 1 : ""}"><span><b>${esc(t.day)}, ${esc(t.time)}</b><span class="tag">${esc([t.level, t.coach && "with " + t.coach].filter(Boolean).join(" "))}</span></span>` +
+        `<span class="side-n" style="color:${full ? "var(--bench)" : "var(--accent)"}">${full ? "Bench only" : `${t.capacity - t.in.length} left`}</span></button>`;
+    }).join("");
+    return sheet(`<h3>Move ${esc(from.day)}, ${esc(from.time)}</h3><p>You can switch within this week, or to a week where you still have room.</p>` +
+      (rows || `<p>There are no other sessions you can move to right now.</p>`) + `<button class="btn quiet wide" style="width:100%;margin-top:6px" data-v="">Keep my session</button>`);
+  }
+
+  function editSheet(sid) {
+    const s = S.sessions.find((x) => x.id === sid);
+    return sheet(`<h3>Edit ${esc(s.day)}, ${esc(s.time)}</h3><p>Everyone signed up gets a message about the change, and the club group sees a short notice.</p>
+      <div class="grid2">
+        <div class="field"><label>Date</label><input type="date" id="e-date" value="${esc(s.date)}"></div>
+        <div class="field"><label>Time</label><input type="time" id="e-time" value="${esc(s.time)}"></div>
+        <div class="field"><label>Level</label><input id="e-level" value="${esc(s.level || "")}"></div>
+        <div class="field"><label>Coach</label><input id="e-coach" value="${esc(s.coach || "")}"></div>
+        <div class="field"><label>Place</label><input id="e-loc" value="${esc(s.location || "")}"></div>
+        <div class="field"><label>Spots</label><input id="e-cap" type="number" min="1" value="${s.capacity}"></div>
+      </div>
+      <div class="actions"><button class="btn quiet wide" data-v="">Close</button><button class="btn wide" data-v="save">Save changes</button></div>`);
+  }
+
+  function askWriteAccess() {
+    if (!tg || S.me.dmOk || !tg.requestWriteAccess) return;
+    try { tg.requestWriteAccess((ok) => { if (ok) { S.me.dmOk = true; api("dm-ok", {}).catch(() => {}); } }); } catch (e) {}
+  }
+
+  // после записи/переноса: «выход на корт» своего аватара и короткое подтверждение
+  function landed(sid) {
+    const s = S.sessions.find((x) => x.id === sid);
+    dropFor = s && s.mine && s.mine.state === "in" ? s.id : null;
+    render();
+    return s && s.mine ? (s.mine.state === "in" ? "You're playing" : `You're #${s.mine.pos} on the bench`) : "";
+  }
+
+  document.addEventListener("click", async (e) => {
+    const el = e.target.closest("[data-a]");
+    if (!el) return;
+    const d = el.dataset;
+    const val = (id) => (document.getElementById(id) || {}).value || "";
+    switch (d.a) {
+      case "tab": tab = d.t; render(); window.scrollTo(0, 0); break;
+      case "week": week = d.w; render(); window.scrollTo(0, 0); break;
+      case "signup": {
+        let r = await act("signup", { sid: Number(d.sid) }, { quiet: true });
+        if (r && r.needKind) { const k = await kindSheet(); if (!k) break; await act("kind", { kind: k.v }, { quiet: true }); r = await act("signup", { sid: Number(d.sid) }, { quiet: true }); }
+        if (r && r.conflict) {
+          if (await confirmBox(`You've reached the weekly limit (${weekRule()}). Move your earlier sign-up here?`)) {
+            const m = await act("move", r.conflict, { quiet: true });
+            if (m && m.ok) toast(landed(r.conflict.sid)); else if (m) toast(m.msg);
+          }
+          break;
+        }
+        if (r && r.ok) { toast(landed(Number(d.sid))); askWriteAccess(); }
+        else if (r) toast(r.msg);
+        break;
+      }
+      case "move-pick": {
+        const pick = await movePicker(Number(d.sid));
+        if (!pick) break;
+        if (pick.full && !(await confirmBox("That session is full, so you'll go on the bench and give up your current spot. Move anyway?"))) break;
+        const r = await act("move", { bid: Number(d.bid), sid: Number(pick.v) }, { quiet: true });
+        if (r && r.ok) toast(landed(Number(pick.v))); else if (r) toast(r.msg);
+        break;
+      }
+      case "move": {
+        if (!(await confirmBox(d.full
+          ? `This session is full, so you'll go on the bench and give up your spot on ${d.from}. Move anyway?`
+          : `Move your sign-up from ${d.from} to this session?`))) break;
+        const r = await act("move", { bid: Number(d.bid), sid: Number(d.sid) }, { quiet: true });
+        if (r && r.ok) toast(landed(Number(d.sid))); else if (r) toast(r.msg);
+        break;
+      }
+      case "cancel":
+        if (await confirmBox(`Cancel your sign-up for ${d.what}?`)) await act("cancel", { bid: Number(d.bid) }, { msg: "Sign-up cancelled" });
+        break;
+      // ── управление
+      case "a-week": await act("admin/week", { date: val("w-date"), weeks: Number(val("w-n")) }); break;
+      case "a-tpl": await act("admin/template", { text: val("tpl") }); break;
+      case "a-add":
+        if (!val("o-date")) { toast("Pick a date for the session."); break; }
+        await act("admin/add", { date: val("o-date"), time: val("o-time"), level: val("o-level"), coach: val("o-coach"), location: val("o-loc"), capacity: Number(val("o-cap")) || S.club.defaultCap });
+        break;
+      case "a-cap": if (Number(d.cap) >= 1) await act("admin/cap", { sid: Number(d.sid), cap: Number(d.cap) }, { quiet: true }); break;
+      case "a-rm": if (await confirmBox(`Remove ${d.name} from this session? They'll get a message.`)) await act("admin/remove", { bid: Number(d.bid) }); break;
+      case "a-edit": {
+        const r = await editSheet(Number(d.sid));
+        if (r && r.v === "save") {
+          const f = r.form;
+          await act("admin/edit", { sid: Number(d.sid), date: f["e-date"], time: f["e-time"], level: f["e-level"], coach: f["e-coach"], location: f["e-loc"], capacity: Number(f["e-cap"]) });
+        }
+        break;
+      }
+      case "a-cancel": if (await confirmBox(`Cancel the session on ${d.what}? Everyone signed up gets a message.`)) await act("admin/cancel-session", { sid: Number(d.sid) }); break;
+      case "a-publish": await act("admin/publish", { title: val("p-title") }); break;
+      case "a-export": await act("admin/export", {}); break;
+    }
+  });
+
+  async function load() {
+    if (!initData) { $root.innerHTML = `<div class="empty"><b>Open this in Telegram</b>Use the “Open app” button in the club group or in the chat with the bot.</div>`; return; }
+    try {
+      const r = await api("state");
+      S = r.state;
+      const sp = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+      if (sp === "mine") tab = "mine";
+      // по умолчанию — первая неделя, где ещё есть предстоящие сессии
+      const up = S.sessions.find((s) => !s.past);
+      week = up ? up.week : null;
+      render();
+    } catch (e) {
+      $root.innerHTML = `<div class="empty"><b>Couldn't load sessions</b>Close the app and open it again from the club group.</div>`;
+    }
+  }
+  if (tg && tg.onEvent) tg.onEvent("themeChanged", render);
+  load();
+  // обновлять, когда приложение снова на экране
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && S && !busy) api("state").then((r) => { S = r.state; render(); }).catch(() => {}); });
+})();
+</script>
+</body>
+</html>

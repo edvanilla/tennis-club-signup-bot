@@ -1,0 +1,5 @@
+BOT_TOKEN=123456:your-test-bot-token
+WEBHOOK_SECRET=any-long-random-string
+ADMIN_IDS=123456789
+# Для тестов без настоящего Telegram: адрес локальной заглушки Bot API
+# TG_API=http://127.0.0.1:9999
