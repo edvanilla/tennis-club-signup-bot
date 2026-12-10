@@ -10,6 +10,7 @@
 
 import { TG, esc, type Keyboard } from "./tg";
 import { handleApi, APP_PATH } from "./api";
+import SCHEMA from "../schema.sql";
 import { fmt, fmtShort, fmtButton, fmtParts, weekKey, parseLocal, dayStart, weekdayTime, WEEKDAYS, localHour, localDate, atLocal } from "./time";
 
 export interface Env {
@@ -119,7 +120,8 @@ export function readConfig(env: Env) {
     other: env.OTHER_GROUP || "Family member",
     otherTags: env.OTHER_GROUP_TAGS ?? "Spouse,Family,Husband,Wife,Partner,Child,Son,Daughter",
     maxPerWeek: num(env.MAX_PER_WEEK, 1),
-    template: (env.DEFAULT_TEMPLATE || FALLBACK_TEMPLATE).trim(),
+    // в панели Cloudflare переменная однострочная — строки шаблона можно разделять «\n» или «;»
+    template: (env.DEFAULT_TEMPLATE || FALLBACK_TEMPLATE).replace(/\\n|;/g, "\n").trim(),
     quietFrom: quiet ? Number(quiet[1]) : null, // null — без «тихих часов»
     quietTo: quiet ? Number(quiet[2]) : null,
     eveningH: evening ? Number(evening[1]) : 20,
@@ -1596,6 +1598,9 @@ export default {
     // Разовая настройка вебхука: открыть https://<worker>/setup?secret=<WEBHOOK_SECRET>
     if (url.pathname === "/setup") {
       if (url.searchParams.get("secret") !== env.WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });
+      // таблицы базы (если их ещё нет) — отдельный db:init не нужен
+      const stmts = String(SCHEMA).replace(/--[^\n]*/g, "").split(";").map((x) => x.trim()).filter(Boolean);
+      await c.db.batch(stmts.map((x) => c.db.prepare(x)));
       const hook = await c.tg.call("setWebhook", {
         url: `${url.origin}/webhook`,
         secret_token: env.WEBHOOK_SECRET,

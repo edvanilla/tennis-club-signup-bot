@@ -12,6 +12,12 @@ type = "Data"
 globs = ["**/*.woff2"]
 fallthrough = true
 
+# Схема базы встроена в код: /setup сам создаёт таблицы
+[[rules]]
+type = "Text"
+globs = ["**/*.sql"]
+fallthrough = true
+
 # Напоминания, сверка участников с группой и подстраховка обновления поста — каждые 5 минут
 [triggers]
 crons = ["*/5 * * * *"]
