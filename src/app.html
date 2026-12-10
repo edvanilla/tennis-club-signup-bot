@@ -290,7 +290,7 @@
   // ───────── карточка сессии ─────────
   function sessionCard(s, mw) {
     const full = s.in.length >= s.capacity;
-    const bench = full && !s.wouldPlay; // с учётом приоритета: полная сессия, но вы вытесните кого-то — это не скамейка
+    const benchOnly = full && !s.wouldPlay; // с учётом приоритета: полная сессия, но вы вытесните кого-то — это не скамейка
     const left = s.capacity - s.in.length;
     const other = mw[s.week] && !s.mine ? mw[s.week] : null;
 
@@ -305,8 +305,8 @@
 
       if (!S.me.member) btn = "";
       else if (s.mine) btn = `<button class="btn bad" data-a="cancel" data-bid="${s.mine.bid}" data-what="${esc(s.day + " at " + s.time)}">${s.mine.state === "in" ? "Cancel" : "Leave bench"}</button>`;
-      else if (other) btn = `<button class="btn quiet" data-a="move" data-bid="${other.mine.bid}" data-sid="${s.id}" data-full="${bench ? 1 : ""}" data-bumps="${s.bumps ? 1 : ""}" data-from="${esc(other.day + " at " + other.time)}">Move here</button>`;
-      else btn = `<button class="btn${bench ? " quiet" : ""}" data-a="signup" data-sid="${s.id}">${bench ? "Join bench" : "Sign up"}</button>`;
+      else if (other) btn = `<button class="btn quiet" data-a="move" data-bid="${other.mine.bid}" data-sid="${s.id}" data-full="${benchOnly ? 1 : ""}" data-bumps="${s.bumps ? 1 : ""}" data-from="${esc(other.day + " at " + other.time)}">Move here</button>`;
+      else btn = `<button class="btn${benchOnly ? " quiet" : ""}" data-a="signup" data-sid="${s.id}">${benchOnly ? "Join bench" : "Sign up"}</button>`;
     }
 
     return `<article class="card ${s.cancelled || s.past ? "dim" : ""}" id="s${s.id}">
@@ -598,6 +598,7 @@
       week = up ? up.week : null;
       render();
     } catch (e) {
+      console.error(e);
       $root.innerHTML = `<div class="empty"><b>Couldn't load sessions</b>Close the app and open it again from the club group.</div>`;
     }
   }
