@@ -136,7 +136,7 @@
   .who-row .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .who-row .grow.me { font-weight: 600; }
   .who-row .t { color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .who-row .pr { margin-left: 6px; font-size: 11px; color: var(--accent); }
+  .who-row .pr { margin-left: 6px; font-size: 11px; color: var(--hint); padding: 1px 6px; border-radius: 6px; background: var(--soft); }
   .who-div { font-size: 12px; color: var(--hint); padding: 6px 0 2px 26px; }
   .tag { font-size: 12px; color: var(--hint); }
   .res-tag { font-size: 12px; font-weight: 600; color: var(--bench); }
@@ -343,7 +343,7 @@
   }
 
   // Кто записан, по порядку очереди и со временем записи — как список голосов в опросе.
-  // Порядок с учётом приоритета, поэтому тот, кто встал выше записавшихся раньше, помечен.
+  // Порядок с учётом приоритета, поэтому у второй группы виден её тег — понятно, почему она ниже.
   const openLists = new Set();
   function whoList(s) {
     const n = s.in.length + s.reserve.length;
@@ -351,7 +351,7 @@
     const row = (p, i) => {
       const me = p.uid === S.me.id;
       return `<div class="who-row"><span class="n">${i}</span>${av(p, "sm" + (me ? " me" : ""))}` +
-        `<span class="grow${me ? " me" : ""}">${me ? "You" : esc(p.name)}${p.prio ? `<span class="pr">priority</span>` : ""}</span>` +
+        `<span class="grow${me ? " me" : ""}">${me ? "You" : esc(p.name)}${p.tag ? `<span class="pr">${esc(p.tag)}</span>` : ""}</span>` +
         `<span class="t">${esc(p.when || "just now")}</span></div>`;
     };
     return `<details class="who-list" data-sid="${s.id}"${openLists.has(s.id) ? " open" : ""}>

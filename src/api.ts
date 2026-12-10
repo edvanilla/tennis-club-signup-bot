@@ -93,7 +93,7 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
   for (const s of sessions) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
 
-  const people = new Map<number, { kind: string | null }>();
+  const people = new Map<number, { kind: string | null; tag?: string | null }>();
   const tokens = new Map<number, string>(); // один человек встречается во многих сессиях — считаем подпись один раз
   const photo = async (id: number) => {
     if (!tokens.has(id)) tokens.set(id, await photoToken(c, id));
@@ -103,15 +103,16 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   for (const s of sessions) {
     const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
     const person = async (e: (typeof entries)[number]) => {
-      if (isAdmin && !people.has(e.uid)) people.set(e.uid, (await getUser(c, e.uid)) ?? { kind: null });
+      if (!people.has(e.uid)) people.set(e.uid, (await getUser(c, e.uid)) ?? { kind: null, tag: null });
       const t = fmtParts(e.at, c.tz);
       return {
         uid: e.uid,
         name: e.name,
         photo: await photo(e.uid),
-        // когда записался («2 Dec 14:50») и стоит ли выше тех, кто записался раньше, — из-за приоритета
+        // когда записался («2 Dec 14:50») и метка второй группы (тег из группы, например «Spouse») —
+        // по ней видно, почему человек стоит ниже тех, кто записался позже
         when: `${t.day.split(" ").slice(1).join(" ")} ${t.time}`,
-        prio: e.kind !== "family" && entries.some((o) => o.kind === "family" && o.at < e.at && entries.indexOf(o) > entries.indexOf(e)),
+        tag: e.kind === "family" ? people.get(e.uid)?.tag || c.cfg.other : null,
         ...(isAdmin ? { bid: e.bid, family: people.get(e.uid)?.kind === "family" } : {}),
       };
     };
