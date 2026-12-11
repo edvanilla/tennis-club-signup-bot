@@ -443,6 +443,29 @@ flowchart TB
   бот видит и без них — проверено в декабре 2026 командой `/people check` на боте без прав админа.
   Если Telegram перестанет отвечать на `getChatMember`, бот работает «мягко»: записываться не запрещается,
   группы участников остаются последними известными.
+
+## Проверка перед запуском
+
+Всё проверено локально на имитации Telegram (запись, приоритеты, вытеснение, фиксация, перенос, лимит недели,
+правка и отмена сессий, всплески нажатий, лимиты Telegram и Cloudflare, подпись мини-приложения).
+Что можно проверить только в настоящем Telegram — в чек-листе [`TESTING.md`](TESTING.md) (~30 минут, тестовый бот и группа).
+
+## Локальная разработка
+
+```
+npm install
+cp wrangler.example.toml wrangler.toml
+cp .dev.vars.example .dev.vars          # BOT_TOKEN, WEBHOOK_SECRET, ADMIN_IDS, TG_API
+npx wrangler d1 execute DB --local --file schema.sql
+npx wrangler dev --local --test-scheduled
+```
+
+`TG_API` позволяет направить запросы к Telegram на локальную заглушку вместо `api.telegram.org`.
+Мини-приложение в браузере: `http://localhost:8787/app#tgWebAppData=<подписанные initData>`.
+Cron вручную: `curl "http://localhost:8787/__scheduled?cron=*/5+*+*+*+*"`. Проверка типов: `npm run check`.
+
+## Известные ограничения
+
 - Аватарки видны, только если человек не скрыл фото настройками приватности — иначе инициалы.
 - Карточка сессии и ответы «видно только вам» — эфемерные сообщения Telegram (Bot API 10.2+). В актуальных приложениях и в Telegram Web
   они показываются; на старых клиентах их может быть не видно — тогда помогут `TAP_CARD=0` и `EPHEMERAL_REPLIES=0`.
