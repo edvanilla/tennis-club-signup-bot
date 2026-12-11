@@ -1577,7 +1577,7 @@ Thu 18:00 | Intermediate/Advanced | Mark | Court 2 | 4</code>
 /cap ID N — change number of spots
 /edit ID | 17.12 18:00 | Level | Coach | Place | Spots — change a session (empty or - = keep); players are notified
 /cancelsession ID — cancel a session and notify everyone
-/post [YYYY-MM-DD YYYY-MM-DD] [title] — in the group: post a live sign-up message
+/post [jan | YYYY-MM-DD YYYY-MM-DD] [title] — in the group: post a live sign-up message (default: the month of the next session)
 /people — everyone who used the bot: status and member tag
 /people check — ask Telegram now: each member's status and tag, and the bot's own rights
 /kind ID|@username priority|other — set priority group manually (only if the bot can't read the group)
