@@ -1579,6 +1579,7 @@ Thu 18:00 | Intermediate/Advanced | Mark | Court 2 | 4</code>
 /cancelsession ID — cancel a session and notify everyone
 /post [YYYY-MM-DD YYYY-MM-DD] [title] — in the group: post a live sign-up message
 /people — everyone who used the bot: status and member tag
+/people check — ask Telegram now: each member's status and tag, and the bot's own rights
 /kind ID|@username priority|other — set priority group manually (only if the bot can't read the group)
 /refresh — redraw sign-up messages
 /export — CSV of all sign-ups
@@ -1689,6 +1690,31 @@ async function onMessage(c: Ctx, msg: any) {
       return c.tg.send(chat, `Cancelled #${args[0]}. Notified ${n} people (those who have started the bot).`);
     }
     case "/people": {
+      if ((args[0] || "").toLowerCase() === "check") {
+        // Живая проверка: что Telegram сейчас отдаёт боту по каждому участнику (статус и тег в группе клуба).
+        // Нужна, чтобы убедиться, что бот видит теги, — например, после смены его прав в группе.
+        const gid = await groupId(c);
+        if (!gid) return c.tg.send(chat, "The club group isn't known yet: send /post in it first.");
+        const me = await c.tg.call<any>("getMe", {});
+        const self = me.ok ? await c.tg.call<any>("getChatMember", { chat_id: gid, user_id: me.result.id }) : null;
+        const users = (await c.db.prepare(`SELECT id, name FROM users ORDER BY name LIMIT 40`).all<{ id: number; name: string }>()).results;
+        const lines: string[] = [];
+        for (const u of users) {
+          const r = await c.tg.call<any>("getChatMember", { chat_id: gid, user_id: u.id });
+          if (!r.ok) {
+            lines.push(`❌ ${esc(u.name)} — ${esc(r.description || "error")}`);
+            continue;
+          }
+          const m = r.result;
+          const tag = m.tag ?? m.custom_title ?? null;
+          await syncMember(c, u.id);
+          lines.push(`${classifyTag(c, tag) === "family" ? "◻️" : "⭐️"} ${esc(u.name)} — ${esc(m.status)}${tag ? `, tag: <b>${esc(tag)}</b>` : ", no tag"}`);
+        }
+        return c.tg.send(
+          chat,
+          `Bot in the group: <b>${esc(self?.result?.status || "unknown")}</b>\n\n${lines.join("\n") || "Nobody yet."}`,
+        );
+      }
       const rows = (await c.db.prepare(`SELECT * FROM users ORDER BY kind, name`).all<{ id: number; name: string; username: string | null; kind: string | null; tag: string | null }>()).results;
       if (!rows.length) return c.tg.send(chat, "Nobody yet.");
       return c.tg.send(
