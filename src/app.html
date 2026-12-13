@@ -127,6 +127,8 @@
   .person { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1px solid var(--sep); }
   .person:first-child { border-top: 0; }
   .person .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card.focus { box-shadow: 0 0 0 2px var(--accent); transition: box-shadow .6s; }
+  @media (prefers-reduced-motion: reduce) { .card.focus { transition: none; } }
   .who-list { margin-top: 10px; border-top: 1px solid var(--sep); }
   .who-list > summary { display: flex; justify-content: space-between; align-items: center; padding: 9px 0 3px; font-size: 13px; color: var(--hint); cursor: pointer; }
   .who-list > summary::after { content: "Show"; color: var(--accent); font-weight: 600; }
@@ -689,12 +691,30 @@
     try {
       const r = await api("state");
       S = r.state;
-      const sp = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+      const sp =
+        (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) ||
+        new URLSearchParams(initData).get("start_param") ||
+        new URLSearchParams(location.hash.slice(1)).get("tgWebAppStartParam");
       if (sp === "mine") tab = "mine";
       // по умолчанию — первая неделя, где ещё есть предстоящие сессии
       const up = S.sessions.find((s) => !s.past);
       week = up ? up.week : null;
+      // открыли с кнопки сессии в посте (startapp=s<id>): её неделя, карточка на экране, список записавшихся раскрыт
+      const focus = /^s(\d+)$/.test(sp || "") ? S.sessions.find((s) => s.id === Number(sp.slice(1))) : null;
+      if (focus) {
+        tab = "sessions";
+        week = focus.week;
+        openLists.add(focus.id);
+      }
       render();
+      if (focus) {
+        const el = document.getElementById(`s${focus.id}`);
+        if (el) {
+          el.scrollIntoView({ block: "center" });
+          el.classList.add("focus");
+          setTimeout(() => el.classList.remove("focus"), 1800);
+        }
+      }
     } catch (e) {
       console.error(e);
       $root.innerHTML = `<div class="empty"><b>Couldn't load sessions</b>Close the app and open it again from the club group.</div>`;

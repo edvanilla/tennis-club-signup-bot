@@ -50,6 +50,7 @@ export interface Env {
   PIN_POST?: string;
   RICH_POST?: string;
   TAP_CARD?: string;
+  TAP_APP?: string;
   SUBREQUEST_LIMIT?: string;
   DEFAULT_WEEKS?: string;
   BUTTON_OPEN_ICON?: string;
@@ -186,6 +187,7 @@ export function readConfig(env: Env) {
     pinPost: flag(env.PIN_POST, true),
     richPost: flag(env.RICH_POST, true),
     tapCard: flag(env.TAP_CARD, true),
+    tapApp: flag(env.TAP_APP, true),
     defaultWeeks: num(env.DEFAULT_WEEKS, 4, 1),
     iconOpen: env.BUTTON_OPEN_ICON ?? "🎾",
     iconFull: env.BUTTON_FULL_ICON ?? "⏳",
@@ -668,6 +670,7 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   // по нажатию раскрываются тренер, корт и кто играет. Сессии сгруппированы по неделям.
   const blocks: { week: string; text: string; button?: Keyboard[number][number] }[] = [];
   const pastLines: string[] = [];
+  const appLink = `https://t.me/${await c.bot()}`;
   // то же содержимое для «rich message» (таблица сессий и раскрывающиеся списки игроков)
   const richRows: string[] = [];
   const richLists: string[] = [];
@@ -720,7 +723,7 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
     };
     richRows.push(`<li><b>${esc(day(s))}</b>, ${time(s)} · ${desc || "Session"} — <b>${count}</b></li>`);
-    if (!c.cfg.tapCard && c.cfg.postNames !== "none" && entries.length) {
+    if (!c.cfg.tapCard && !c.cfg.tapApp && c.cfg.postNames !== "none" && entries.length) {
       // как список голосов в опросе: по порядку очереди, со временем записи и тегом второй группы
       const li = (e: Entry) => {
         const t = fmtParts(e.at, c.tz);
@@ -740,7 +743,10 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     blocks.push({
       week: s.week,
       text: `<blockquote${lines.length > 3 ? " expandable" : ""}>${lines.join("\n")}</blockquote>`,
-      button: { text: `${full ? c.cfg.iconFull : c.cfg.iconOpen} ${day(s)} · ${count}`, callback_data: `b:${s.id}` },
+      // TAP_APP: кнопка открывает мини-апп сразу на этой сессии; иначе — нажатие обрабатывает бот (карточка или запись)
+      button: c.cfg.tapApp
+        ? { text: `${full ? c.cfg.iconFull : c.cfg.iconOpen} ${day(s)} · ${count}`, url: `${appLink}?startapp=s${s.id}` }
+        : { text: `${full ? c.cfg.iconFull : c.cfg.iconOpen} ${day(s)} · ${count}`, callback_data: `b:${s.id}` },
     });
   }
   if (pastLines.length) {
@@ -787,7 +793,7 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   if (hidden) lines.push(`<i>…and ${hidden} more session${hidden > 1 ? "s" : ""} — see them in the app.</i>`);
   if (!all.length) lines.push("No sessions yet.");
   kb.push([
-    { text: "📱 Open app", url: `https://t.me/${await c.bot()}?startapp=s` },
+    { text: "📱 Open app", url: `${appLink}?startapp=s` },
     { text: "📋 My sessions", url: await c.botLink("my") },
   ]);
   // rich message: таблица сессий, ниже — кто записался. Лимиты Telegram: 32 768 символов и 500 блоков;
@@ -800,10 +806,14 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   const rich =
     `<h3>${title}</h3>` +
     (richRows.length
-      ? (c.cfg.tapCard ? `<p><i>Tap a session below to see who's playing and to sign up.</i></p>` : "") + weeksHtml
+      ? (c.cfg.tapApp
+          ? `<p><i>Tap a session below to open it in the app: who's playing, sign up, cancel or move.</i></p>`
+          : c.cfg.tapCard
+            ? `<p><i>Tap a session below to see who's playing and to sign up.</i></p>`
+            : "") + weeksHtml
       : `<p>No sessions yet.</p>`) +
     (richLists.length ? `<h4>Who's signed up</h4>${richLists.join("")}` : "") +
-    (richPast.length && !c.cfg.tapCard ? `<details><summary>Past sessions (${richPast.length})</summary><ul>${richPast.slice(-20).join("")}</ul></details>` : "");
+    (richPast.length && !c.cfg.tapCard && !c.cfg.tapApp ? `<details><summary>Past sessions (${richPast.length})</summary><ul>${richPast.slice(-20).join("")}</ul></details>` : "");
   const richBlocks = (rich.match(/<(tr|li|details|p|h3|h4|table|ol|ul)\b/g) || []).length;
   const richOk = c.cfg.richPost && rich.length < 30000 && richBlocks < 450;
   return { text: lines.join("\n").trim(), kb, rich: richOk ? rich : null };
