@@ -271,6 +271,7 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
   const tgUser = await verifyInitData(req.headers.get("x-init-data") || "", c.env.BOT_TOKEN, c.cfg.authMaxAge);
   if (!tgUser) return json({ error: "unauthorized" }, 401);
   const uid = tgUser.id;
+  c.dmReserve = 22; // после действия ещё строим экран мини-аппа
   await upsertUser(c, tgUser, !!tgUser.allows_write_to_pm);
 
   const body: any = req.method === "POST" ? await req.json().catch(() => ({})) : {};

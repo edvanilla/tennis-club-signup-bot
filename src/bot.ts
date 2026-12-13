@@ -309,6 +309,12 @@ export class Ctx {
    * why — причина для вытеснений без конкретного человека (админ уменьшил места, сменилась группа и т. п.).
    * moved — перенос: в новой сессии «записался» превращается в «перенёсся из …».
    */
+  /**
+   * Сколько запросов держать про запас, отправляя личное сообщение сразу (иначе — в outbox, cron отправит позже).
+   * Мини-аппу после действия ещё строить экран (~17 запросов), кнопке в Telegram — только ответить.
+   * В cron — большой запас: там длинные циклы.
+   */
+  dmReserve = 38;
   events: Ev[] = [];
   why?: string;
   moved?: { uid: number; sid: number; from: string };
@@ -512,7 +518,7 @@ async function appKb(c: Ctx): Promise<Keyboard | undefined> {
 async function dm(c: Ctx, uid: number, text: string, kb?: Keyboard) {
   // Рассылка большому составу (правка или отмена сессии) не влезает в лимит запросов бесплатного Cloudflare:
   // что не успели отправить сейчас, уходит в outbox, и cron отправит это в ближайшие минуты.
-  if (!c.room(38)) {
+  if (!c.room(c.dmReserve)) {
     c.queueDm({ uid, text, kb });
     return true;
   }
@@ -1626,6 +1632,7 @@ type SessionEdit = { when?: number; level?: string | null; coach?: string | null
 
 /** Изменить сессию, не теряя записей: все записавшиеся получают сообщение, в группе — объявление */
 export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
+  c.dmReserve = Math.max(c.dmReserve, 38); // рассылка всем записавшимся — держим большой запас, остальное в outbox
   const s = await getSession(c, sid);
   if (!s || s.status !== "open") return { ok: false, msg: "Session not found or cancelled." };
   const next: Session = {
@@ -1677,6 +1684,7 @@ export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
 }
 
 export async function opCancelSession(c: Ctx, sid: number) {
+  c.dmReserve = Math.max(c.dmReserve, 38);
   const s = await getSession(c, sid);
   if (!s) return null;
   const people = (await c.db.prepare(`SELECT user_id FROM bookings WHERE session_id=? AND status='active'`).bind(sid).all<{ user_id: number }>()).results;
@@ -2161,6 +2169,7 @@ export default {
         return new Response("forbidden", { status: 403 });
       }
       const update: any = await req.json();
+      c.dmReserve = 12;
       try {
         if (update.callback_query) {
           const cb = update.callback_query;
