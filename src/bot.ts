@@ -50,6 +50,7 @@ export interface Env {
   PIN_POST?: string;
   RICH_POST?: string;
   TAP_CARD?: string;
+  SUBREQUEST_LIMIT?: string;
   DEFAULT_WEEKS?: string;
   BUTTON_OPEN_ICON?: string;
   BUTTON_FULL_ICON?: string;
@@ -202,6 +203,11 @@ export class Ctx {
   constructor(public env: Env, private exec?: ExecutionContext) {
     this.cfg = readConfig(env);
     this.tg = new TG(env.BOT_TOKEN, env.TG_API || "https://api.telegram.org");
+    const call = this.tg.call.bind(this.tg);
+    this.tg.call = ((m: string, p: unknown) => {
+      this.used++;
+      return call(m, p as any);
+    }) as TG["call"];
     this.tz = env.TIMEZONE || "UTC";
     this.cutoff = (Number(env.CANCEL_CUTOFF_HOURS ?? 0) || 0) * HOUR;
     this.lock = (Number(env.LOCK_HOURS ?? 1) || 0) * HOUR;
@@ -212,10 +218,83 @@ export class Ctx {
         .filter(Boolean),
     );
   }
-  get db() {
-    return this.env.DB;
+  /**
+   * Сколько запросов (к базе и к Telegram) уже сделано за это срабатывание. Бесплатный Cloudflare даёт 50
+   * на срабатывание, платный — 1000 (`SUBREQUEST_LIMIT`). Долгие циклы (cron) останавливаются заранее
+   * и доделывают остальное в следующий запуск.
+   */
+  used = 0;
+  get limit() {
+    return Number(this.env.SUBREQUEST_LIMIT) || 50;
+  }
+  /** Осталось ли место хотя бы на n запросов (с запасом на завершение) */
+  room(n: number) {
+    return this.used + n <= this.limit;
+  }
+  private _db?: D1Database;
+  get db(): D1Database {
+    if (this._db) return this._db;
+    const raw = this.env.DB;
+    const self = this;
+    const wrap = (st: any): any =>
+      new Proxy(st, {
+        get(t, k) {
+          if (k === "__raw") return t;
+          const v = t[k];
+          if (k === "bind") return (...a: unknown[]) => wrap(v.apply(t, a));
+          if (k === "first" || k === "all" || k === "run" || k === "raw")
+            return (...a: unknown[]) => {
+              self.used++;
+              return v.apply(t, a);
+            };
+          return typeof v === "function" ? v.bind(t) : v;
+        },
+      });
+    this._db = {
+      prepare: (q: string) => wrap(raw.prepare(q)),
+      batch: (x: any[]) => {
+        self.used++;
+        return raw.batch(x.map((y) => y.__raw ?? y));
+      },
+      exec: (q: string) => {
+        self.used++;
+        return raw.exec(q);
+      },
+      dump: () => raw.dump(),
+      withSession: (...a: any[]) => (raw as any).withSession(...a),
+    } as unknown as D1Database;
+    return this._db;
   }
   /** Доделать работу после ответа Telegram (до ~30 с) */
+  /** Значения settings, прочитанные за это срабатывание (app_url и т. п. читаются много раз) */
+  memo = new Map<string, string | null>();
+  /** Личные сообщения, на которые не хватило запросов: уйдут в таблицу outbox, cron отправит их позже */
+  outbox: { uid: number; text: string; kb?: Keyboard }[] = [];
+  private outboxFlush?: Promise<void>;
+  queueDm(m: { uid: number; text: string; kb?: Keyboard }) {
+    this.outbox.push(m);
+    if (this.outboxFlush) return;
+    this.outboxFlush = (async () => {
+      // ждём, пока рассылка закончит набирать сообщения, и пишем их одной пачкой (один запрос к базе)
+      let n = -1;
+      while (n !== this.outbox.length) {
+        n = this.outbox.length;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const rows = this.outbox.splice(0);
+      const ins = (db: D1Database) =>
+        db.batch(rows.map((m) => db.prepare(`INSERT INTO outbox(user_id,text,kb,created_at) VALUES(?,?,?,?)`).bind(m.uid, m.text, m.kb ? JSON.stringify(m.kb) : null, Date.now())));
+      try {
+        await ins(this.db);
+      } catch {
+        await this.db.prepare(OUTBOX_SQL).run();
+        await ins(this.db);
+      }
+      console.log(`outbox: queued ${rows.length} messages`);
+      this.outboxFlush = undefined;
+    })().catch((e) => console.log("outbox error", e?.stack || e));
+    this.exec?.waitUntil(this.outboxFlush);
+  }
   defer(fn: () => Promise<unknown>) {
     const p = fn().catch((e) => console.log("deferred error", e?.stack || e));
     if (this.exec) this.exec.waitUntil(p);
@@ -282,8 +361,8 @@ export async function getSession(c: Ctx, id: number) {
 
 export async function groupId(c: Ctx): Promise<number | null> {
   if (c.env.GROUP_ID) return Number(c.env.GROUP_ID);
-  const r = await c.db.prepare(`SELECT value FROM settings WHERE key='group_id'`).first<{ value: string }>();
-  return r ? Number(r.value) : null;
+  const v = await getSetting(c, "group_id");
+  return v ? Number(v) : null;
 }
 
 /** Первая группа, где опубликовали список или нажали кнопку, становится группой клуба */
@@ -383,6 +462,12 @@ async function appKb(c: Ctx): Promise<Keyboard | undefined> {
 }
 
 async function dm(c: Ctx, uid: number, text: string, kb?: Keyboard) {
+  // Рассылка большому составу (правка или отмена сессии) не влезает в лимит запросов бесплатного Cloudflare:
+  // что не успели отправить сейчас, уходит в outbox, и cron отправит это в ближайшие минуты.
+  if (!c.room(38)) {
+    c.queueDm({ uid, text, kb });
+    return true;
+  }
   const u = await getUser(c, uid);
   if (!u?.dm_ok) return false;
   const r = await c.tg.send(uid, text, kb, isQuiet(c) ? { disable_notification: true } : {});
@@ -1322,11 +1407,14 @@ export async function getTemplate(c: Ctx) {
 // ───────────────────────── операции (общие для команд и мини-аппа) ─────────────────────────
 
 export async function getSetting(c: Ctx, key: string) {
+  if (c.memo.has(key)) return c.memo.get(key)!;
   const r = await c.db.prepare(`SELECT value FROM settings WHERE key=?`).bind(key).first<{ value: string }>();
+  if (key === "app_url" || key === "group_id" || key === "bot_username") c.memo.set(key, r?.value ?? null);
   return r?.value ?? null;
 }
 
 export async function setSetting(c: Ctx, key: string, value: string) {
+  if (c.memo.has(key)) c.memo.set(key, value);
   await c.db.prepare(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(key, value).run();
 }
 
@@ -1697,7 +1785,9 @@ async function onMessage(c: Ctx, msg: any) {
         if (!gid) return c.tg.send(chat, "The club group isn't known yet: send /post in it first.");
         const me = await c.tg.call<any>("getMe", {});
         const self = me.ok ? await c.tg.call<any>("getChatMember", { chat_id: gid, user_id: me.result.id }) : null;
-        const users = (await c.db.prepare(`SELECT id, name FROM users ORDER BY name LIMIT 40`).all<{ id: number; name: string }>()).results;
+        // бесплатный Cloudflare даёт 50 запросов (к Telegram и к базе) на одно срабатывание — проверяем не больше 40 человек
+        const all = (await c.db.prepare(`SELECT id, name FROM users ORDER BY name`).all<{ id: number; name: string }>()).results;
+        const users = all.slice(0, 40);
         const lines: string[] = [];
         for (const u of users) {
           const r = await c.tg.call<any>("getChatMember", { chat_id: gid, user_id: u.id });
@@ -1707,12 +1797,12 @@ async function onMessage(c: Ctx, msg: any) {
           }
           const m = r.result;
           const tag = m.tag ?? m.custom_title ?? null;
-          await syncMember(c, u.id);
           lines.push(`${classifyTag(c, tag) === "family" ? "◻️" : "⭐️"} ${esc(u.name)} — ${esc(m.status)}${tag ? `, tag: <b>${esc(tag)}</b>` : ", no tag"}`);
         }
         return c.tg.send(
           chat,
-          `Bot in the group: <b>${esc(self?.result?.status || "unknown")}</b>\n\n${lines.join("\n") || "Nobody yet."}`,
+          `Bot in the group: <b>${esc(self?.result?.status || "unknown")}</b>\n\n${lines.join("\n") || "Nobody yet."}` +
+            (all.length > users.length ? `\n\n…and ${all.length - users.length} more (checked the first ${users.length}).` : ""),
         );
       }
       const rows = (await c.db.prepare(`SELECT * FROM users ORDER BY kind, name`).all<{ id: number; name: string; username: string | null; kind: string | null; tag: string | null }>()).results;
@@ -1772,8 +1862,33 @@ async function onMessage(c: Ctx, msg: any) {
 
 // ───────────────────────── напоминания (cron) ─────────────────────────
 
+const OUTBOX_SQL = `CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, text TEXT NOT NULL, kb TEXT, created_at INTEGER NOT NULL)`;
+
+/** Отправить отложенные личные сообщения (порцией, в пределах лимита запросов) */
+async function drainOutbox(c: Ctx) {
+  let rows: { id: number; user_id: number; text: string; kb: string | null }[] = [];
+  try {
+    rows = (
+      await c.db
+        .prepare(`SELECT o.id, o.user_id, o.text, o.kb, u.dm_ok FROM outbox o LEFT JOIN users u ON u.id=o.user_id ORDER BY o.id LIMIT 30`)
+        .all<any>()
+    ).results;
+  } catch {
+    return; // таблицы ещё нет — значит, и отправлять нечего
+  }
+  const sent: number[] = [];
+  for (const m of rows as any[]) {
+    if (!c.room(26)) break; // остальное в cron — до ~24 запросов
+    if (m.dm_ok) await c.tg.send(m.user_id, m.text, m.kb ? JSON.parse(m.kb) : undefined, isQuiet(c) ? { disable_notification: true } : {});
+    sent.push(m.id);
+  }
+  if (sent.length) await c.db.prepare(`DELETE FROM outbox WHERE id IN (${sent.join(",")})`).run();
+}
+
 async function cron(c: Ctx) {
   const now = Date.now();
+  await drainOutbox(c);
   const hours = Number(c.env.REMIND_HOURS ?? 3) || 0;
   if (hours > 0) {
     // кандидаты на ближайшие сутки; кому пора — решает remindAt (ночные напоминания переносятся на вечер)
@@ -1790,6 +1905,7 @@ async function cron(c: Ctx) {
     ).results;
     const due = candidates.filter((r) => remindAt(c, r.starts_at, hours) <= now).slice(0, c.cfg.remindBatch);
     for (const r of due) {
+      if (!c.room(36)) break; // остальное — в следующий запуск
       await c.db.prepare(`UPDATE bookings SET reminded=1 WHERE id=?`).bind(r.bid).run();
       const when = localDate(r.starts_at, c.tz) === localDate(now, c.tz) ? "today" : "tomorrow";
       const where = `${esc(whatOf(r))}${r.location ? `, ${esc(r.location)}` : ""}`;
@@ -1815,10 +1931,13 @@ async function cron(c: Ctx) {
       .bind(now, now - HOUR, c.cfg.syncBatch)
       .all<{ uid: number }>()
   ).results;
-  let dirty = false;
+  // недели, где у кого-то поменялась группа или кто-то вышел из группы клуба, — пересчитать составы.
+  // Если в прошлый запуск на пересчёт не хватило запросов, недели ждут в settings.pending_weeks.
+  const pending = new Set<string>(JSON.parse((await getSetting(c, "pending_weeks")) || "[]"));
   for (const p of people) {
+    if (!c.room(36)) break; // запас на пересчёт и правку поста; остальных сверим в следующий запуск
     const m = await syncMember(c, p.uid);
-    if (m.changed) dirty = true;
+    if (!m.changed && m.member) continue;
     if (!m.member) {
       await c.db
         .prepare(
@@ -1827,17 +1946,31 @@ async function cron(c: Ctx) {
         )
         .bind(now, p.uid)
         .run();
-      dirty = true;
     }
+    const weeks = (
+      await c.db
+        .prepare(`SELECT DISTINCT s.week FROM bookings b JOIN sessions s ON s.id=b.session_id WHERE b.user_id=? AND s.starts_at > ?`)
+        .bind(p.uid, now)
+        .all<{ week: string }>()
+    ).results;
+    for (const w of weeks) pending.add(w.week);
   }
-  if (dirty) {
-    const weeks = (await c.db.prepare(`SELECT DISTINCT week FROM sessions WHERE starts_at > ? AND status='open'`).bind(now).all<{ week: string }>()).results;
-    for (const w of weeks) await recomputeWeek(c, w.week);
-    await refreshBoards(c);
+  if (pending.size) {
+    const done: string[] = [];
+    for (const w of pending) {
+      if (!c.room(32)) break; // пересчёт недели — до ~25 запросов, плюс правка поста
+      const before = c.used;
+      await recomputeWeek(c, w);
+      console.log(`cron: recompute ${w} took ${c.used - before} requests`);
+      done.push(w);
+    }
+    for (const w of done) pending.delete(w);
+    await setSetting(c, "pending_weeks", JSON.stringify([...pending]));
+    if (done.length) await refreshBoards(c);
   }
 
   // подстраховка: если правка списков в группе не успела выполниться — делаем сейчас
-  await flushBoards(c);
+  if (c.room(8)) await flushBoards(c);
 
   // сессии, начавшиеся за последние 20 минут, — убираем их кнопки из списка в группе
   const started = await c.db
@@ -1913,6 +2046,7 @@ export default {
   },
 
   async scheduled(_e: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(cron(new Ctx(env, ctx)));
+    const c = new Ctx(env, ctx);
+    ctx.waitUntil(cron(c).finally(() => console.log(`cron: ${c.used} of ${c.limit} requests used`)));
   },
 };

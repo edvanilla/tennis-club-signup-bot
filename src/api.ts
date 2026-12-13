@@ -93,7 +93,6 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
   for (const s of sessions) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
 
-  const people = new Map<number, { kind: string | null; tag?: string | null }>();
   const tokens = new Map<number, string>(); // один человек встречается во многих сессиях — считаем подпись один раз
   const photo = async (id: number) => {
     if (!tokens.has(id)) tokens.set(id, await photoToken(c, id));
@@ -103,7 +102,6 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   for (const s of sessions) {
     const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
     const person = async (e: (typeof entries)[number]) => {
-      if (!people.has(e.uid)) people.set(e.uid, (await getUser(c, e.uid)) ?? { kind: null, tag: null });
       const t = fmtParts(e.at, c.tz);
       return {
         uid: e.uid,
@@ -112,8 +110,9 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
         // когда записался («2 Dec 14:50») и метка второй группы (тег из группы, например «Spouse») —
         // по ней видно, почему человек стоит ниже тех, кто записался позже
         when: `${t.day.split(" ").slice(1).join(" ")} ${t.time}`,
-        tag: e.kind === "family" ? people.get(e.uid)?.tag || c.cfg.other : null,
-        ...(isAdmin ? { bid: e.bid, family: people.get(e.uid)?.kind === "family" } : {}),
+        // тег и группа уже есть в записи (computeWeek берёт их из users одним запросом)
+        tag: e.tag,
+        ...(isAdmin ? { bid: e.bid, family: e.kind === "family" } : {}),
       };
     };
     const mine = entries.find((e) => e.uid === uid);

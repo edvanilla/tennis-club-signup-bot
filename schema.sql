@@ -54,3 +54,12 @@ CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
+
+-- Личные сообщения, которые не успели отправить сразу (большая рассылка не влезла в лимит запросов) — их отправит cron
+CREATE TABLE IF NOT EXISTS outbox (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL,
+  text       TEXT    NOT NULL,
+  kb         TEXT,
+  created_at INTEGER NOT NULL
+);
