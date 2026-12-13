@@ -22,6 +22,11 @@ fallthrough = true
 [triggers]
 crons = ["*/5 * * * *"]
 
+# Логи Worker'а: Workers → бот → Observability
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [[d1_databases]]
 binding = "DB"
 database_name = "tennis-booking"

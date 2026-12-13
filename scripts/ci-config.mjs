@@ -31,6 +31,12 @@ fallthrough = true
 [triggers]
 crons = ["*/5 * * * *"]
 
+# Логи Worker'а (Workers → бот → Observability). Включаются при каждой выкладке,
+# чтобы переключатель в панели не сбрасывался деплоем.
+[observability]
+enabled = true
+head_sampling_rate = 1
+
 [[d1_databases]]
 binding = "DB"
 database_name = "${process.env.DB_NAME || name}"

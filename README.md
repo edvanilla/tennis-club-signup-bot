@@ -330,16 +330,30 @@ flowchart TB
    Шаблон недели в одну строку — строки разделяются `;`:
    `DEFAULT_TEMPLATE="Wed 19:00 | Beginners | Anna | Court 1 | 4;Thu 18:00 | Advanced | Mark | Court 2 | 4"`.
    Секреты `BOT_TOKEN` и `WEBHOOK_SECRET` — там же, с галочкой Secret.
-2. **Подключите репозиторий.** Settings → Builds → Connect → GitHub → выберите репозиторий и ветку `main`.
+2. **Подключите репозиторий.** Settings → Builds → Connect → GitHub → выберите репозиторий и ветку:
+   `main` для тестового бота, `release` для боевого (см. ниже).
    - Deploy command: `npm run ci:deploy`
    - Build variables: `WORKER_NAME` — имя Worker'а, `DB_ID` — id базы D1 (Storage & databases → D1),
      `DB_NAME` — имя базы.
-3. **Готово:** каждый пуш в `main` собирает и выкладывает бота. `ci:deploy` создаёт `wrangler.toml` без настроек клуба
+3. **Готово:** каждый пуш в ветку собирает и выкладывает бота. `ci:deploy` создаёт `wrangler.toml` без настроек клуба
    и деплоит с `--keep-vars`, поэтому переменные и секреты из панели не трогаются.
    Таблицы в новой базе создаст `/setup` (шаг 7 установки).
 
 Тестовый и боевой боты — это два Worker'а, подключённых к одному репозиторию, у каждого свои переменные и база.
 Статус сборки виден в Worker → Deployments; если сборка упала, работает предыдущая версия.
+
+**Две ветки: `main` и `release`.** Тестовый бот собирается из `main`, боевой — из `release`.
+Любой пуш в `main` сначала попадает только на тестовый бот. Когда проверили — переносим в боевой:
+
+```bash
+git push origin main:release
+```
+
+(или в GitHub: Pull request `main` → `release`, Merge). Откатить боевой бот — Worker → Deployments → предыдущая
+версия → Rollback; это не трогает базу и переменные.
+
+**Логи.** `ci:deploy` включает их сам (`[observability]` в `wrangler.toml`), смотреть — Worker → Observability.
+Строка `cron: N of 50 requests used` показывает запас по лимиту Cloudflare.
 
 ## Конфигурация
 
