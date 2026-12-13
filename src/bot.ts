@@ -807,7 +807,7 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     `<h3>${title}</h3>` +
     (richRows.length
       ? (c.cfg.tapApp
-          ? `<p><i>Tap a session below to open it in the app: who's playing, sign up, cancel or move.</i></p>`
+          ? `<p><i>Tap a session below to sign up. The app opens on that session: who's playing, cancel or move.</i></p>`
           : c.cfg.tapCard
             ? `<p><i>Tap a session below to see who's playing and to sign up.</i></p>`
             : "") + weeksHtml

@@ -713,6 +713,11 @@
           el.scrollIntoView({ block: "center" });
           el.classList.add("focus");
           setTimeout(() => el.classList.remove("focus"), 1800);
+          // нажатие на сессию в посте = запись: жмём «Sign up» / «Join bench» за человека.
+          // Если на этой неделе он уже записан на другую сессию — «Move here» (с подтверждением, отменить можно).
+          // Уже записан сюда, прошла или отменена — кнопок нет, ничего не делаем.
+          const btn = el.querySelector('[data-a="signup"]') || el.querySelector('[data-a="move"]');
+          if (btn) btn.click();
         }
       }
     } catch (e) {
