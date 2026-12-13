@@ -51,6 +51,7 @@ export interface Env {
   RICH_POST?: string;
   TAP_CARD?: string;
   TAP_APP?: string;
+  POST_STYLE?: string;
   SUBREQUEST_LIMIT?: string;
   DEFAULT_WEEKS?: string;
   BUTTON_OPEN_ICON?: string;
@@ -188,6 +189,7 @@ export function readConfig(env: Env) {
     richPost: flag(env.RICH_POST, true),
     tapCard: flag(env.TAP_CARD, true),
     tapApp: flag(env.TAP_APP, true),
+    postStyle: (env.POST_STYLE || "list").toLowerCase(),
     defaultWeeks: num(env.DEFAULT_WEEKS, 4, 1),
     iconOpen: env.BUTTON_OPEN_ICON ?? "🎾",
     iconFull: env.BUTTON_FULL_ICON ?? "⏳",
@@ -654,7 +656,11 @@ export async function signUp(c: Ctx, uid: number, sid: number) {
 
 // ───────────────────────── доска в группе ─────────────────────────
 
-export async function boardContent(c: Ctx, board: { title: string | null; from_ms: number; to_ms: number | null }) {
+export async function boardContent(
+  c: Ctx,
+  board: { title: string | null; from_ms: number; to_ms: number | null },
+  style: string = c.cfg.postStyle,
+) {
   const now = Date.now();
   const all = (
     await c.db
@@ -673,6 +679,12 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   const appLink = `https://t.me/${await c.bot()}`;
   // то же содержимое для «rich message» (таблица сессий и раскрывающиеся списки игроков)
   const richRows: string[] = [];
+  // строки поста в разных стилях (POST_STYLE): list — как есть, lights — светофор, dots — места кружками, table — таблица
+  type RichItem =
+    | { k: "week"; label: string }
+    | { k: "cancel"; day: string; time: string }
+    | { k: "sess"; day: string; time: string; desc: string; ins: number; cap: number; bench: number };
+  const items: RichItem[] = [];
   const richLists: string[] = [];
   const richPast: string[] = [];
   let richWeek: string | null = null;
@@ -703,11 +715,13 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
     if (s.week !== richWeek) {
       // строка-разделитель недели в таблице
       richRows.push(`<p><b>${esc(weekLabel(s.week))}</b></p>`);
+      items.push({ k: "week", label: weekLabel(s.week) });
       richWeek = s.week;
     }
     if (s.status === "cancelled") {
       blocks.push({ week: s.week, text: `<blockquote><s><b>${esc(date(s))}</b> ${time(s)}</s> · cancelled</blockquote>` });
       richRows.push(`<li><s>${esc(day(s))}, ${time(s)}</s> · <i>cancelled</i></li>`);
+      items.push({ k: "cancel", day: day(s), time: time(s) });
       continue;
     }
     const full = ins.length >= s.capacity;
@@ -723,6 +737,7 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
       return `<a href="tg://user?id=${e.uid}">${esc(e.name)}</a>`;
     };
     richRows.push(`<li><b>${esc(day(s))}</b>, ${time(s)} · ${desc || "Session"} — <b>${count}</b></li>`);
+    items.push({ k: "sess", day: day(s), time: time(s), desc: desc || "Session", ins: ins.length, cap: s.capacity, bench: res.length });
     if (!c.cfg.tapCard && !c.cfg.tapApp && c.cfg.postNames !== "none" && entries.length) {
       // как список голосов в опросе: по порядку очереди, со временем записи и тегом второй группы
       const li = (e: Entry) => {
@@ -800,9 +815,57 @@ export async function boardContent(c: Ctx, board: { title: string | null; from_m
   // если не помещается — пост остаётся обычным текстом.
   const title = `${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}${esc(board.title || c.cfg.postTitle)}`;
   // недели — подзаголовки, сессии — строки списка; кто записан — в карточке по нажатию на сессию
-  const weeksHtml = richRows
-    .join("")
-    .replace(/(<li>.*?<\/li>)+/g, (m) => `<ul>${m}</ul>`);
+  const light = (it: { ins: number; cap: number }) => (it.ins >= it.cap ? "🔴" : it.cap - it.ins === 1 ? "🟡" : "🟢");
+  const spots = (it: { ins: number; cap: number; bench: number }) =>
+    it.ins >= it.cap ? `full${it.bench ? ` +${it.bench}` : ""}` : it.cap - it.ins === 1 ? `${it.ins}/${it.cap} · 1 left` : `${it.ins}/${it.cap}`;
+  const dots = (it: { ins: number; cap: number }) => {
+    const n = Math.min(it.cap, 8);
+    const f = Math.min(it.ins, n);
+    return (it.ins >= it.cap ? "🔴" : "🟢").repeat(f) + "⚪".repeat(n - f);
+  };
+  const wrapLists = (h: string) => h.replace(/(<li>.*?<\/li>)+/g, (m) => `<ul>${m}</ul>`);
+  let weeksHtml: string;
+  if (style === "lights") {
+    weeksHtml = wrapLists(
+      items
+        .map((it) =>
+          it.k === "week"
+            ? `<p><b>${esc(it.label)}</b></p>`
+            : it.k === "cancel"
+              ? `<li>✖️ <s>${esc(it.day)}, ${it.time}</s> · <i>cancelled</i></li>`
+              : `<li>${light(it)} <b>${esc(it.day)}</b>, ${it.time} · ${it.desc} — <b>${spots(it)}</b></li>`,
+        )
+        .join(""),
+    );
+  } else if (style === "dots") {
+    weeksHtml = wrapLists(
+      items
+        .map((it) =>
+          it.k === "week"
+            ? `<p><b>${esc(it.label)}</b></p>`
+            : it.k === "cancel"
+              ? `<li><s>${esc(it.day)}, ${it.time}</s> · <i>cancelled</i></li>`
+              : `<li><b>${esc(it.day)}</b>, ${it.time} · ${it.desc}<br>${dots(it)}  <b>${spots(it)}</b>${it.ins >= it.cap && it.bench ? " on bench" : ""}</li>`,
+        )
+        .join(""),
+    );
+  } else if (style === "table") {
+    const bar = (it: { ins: number; cap: number }) => "▰".repeat(Math.min(it.ins, it.cap)) + "▱".repeat(Math.max(it.cap - it.ins, 0));
+    weeksHtml =
+      `<table striped compact><tr><th>Day</th><th>Time</th><th>Session</th><th align="right">Spots</th></tr>` +
+      items
+        .map((it) =>
+          it.k === "week"
+            ? `<tr><td colspan="4"><b>${esc(it.label)}</b></td></tr>`
+            : it.k === "cancel"
+              ? `<tr><td><s>${esc(it.day)}</s></td><td><s>${it.time}</s></td><td><i>cancelled</i></td><td></td></tr>`
+              : `<tr><td><b>${esc(it.day)}</b></td><td>${it.time}</td><td>${it.desc}</td><td align="right">${bar(it)} ${spots(it)}</td></tr>`,
+        )
+        .join("") +
+      `</table>`;
+  } else {
+    weeksHtml = wrapLists(richRows.join(""));
+  }
   const rich =
     `<h3>${title}</h3>` +
     (richRows.length
@@ -1679,6 +1742,7 @@ Thu 18:00 | Intermediate/Advanced | Mark | Court 2 | 4</code>
 /people — everyone who used the bot: status and member tag
 /people check — ask Telegram now: each member's status and tag, and the bot's own rights
 /kind ID|@username priority|other — set priority group manually (only if the bot can't read the group)
+/preview lights|dots|table|list — in the group: try a post style (not pinned, not updated)
 /refresh — redraw sign-up messages
 /export — CSV of all sign-ups
 /whoami — your Telegram id`;
@@ -1857,6 +1921,18 @@ async function onMessage(c: Ctx, msg: any) {
       if ((await opPublish(c, chat, title, from, to)) && c.cfg.postDeleteCommand) {
         await c.tg.call("deleteMessage", { chat_id: chat, message_id: msg.message_id }); // если у бота есть права
       }
+      return;
+    }
+    case "/preview": {
+      // Примерка вида поста: /preview lights | dots | table | list — пост на ближайший месяц в этом стиле,
+      // без закрепления и без обновлений (бот его не запоминает). Чтобы сравнить стили и выбрать POST_STYLE.
+      if (isPrivate) return c.tg.send(chat, "Send /preview in the club group.");
+      const style = (args[0] || c.cfg.postStyle).toLowerCase();
+      const mr = await monthRange(c);
+      const { text, kb, rich } = await boardContent(c, { title: `${monthTitle(c.cfg.postTitle, mr.name)} · preview: ${style}`, from_ms: mr.from, to_ms: mr.to }, style);
+      const r = rich ? await c.tg.sendRich(chat, rich, kb) : await c.tg.send(chat, text, kb);
+      if (!r.ok) await c.tg.send(chat, `Preview failed: ${esc(r.description || "unknown error")}`);
+      await c.tg.call("deleteMessage", { chat_id: chat, message_id: msg.message_id });
       return;
     }
     case "/refresh":
