@@ -140,6 +140,10 @@
   .who-row .t { color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .who-row .pr { margin-left: 6px; font-size: 11px; color: var(--hint); padding: 1px 6px; border-radius: 6px; background: var(--soft); }
   .who-div { font-size: 12px; color: var(--hint); padding: 6px 0 2px 26px; }
+  .hist-row { display: flex; gap: 10px; padding: 5px 0; font-size: 13px; line-height: 1.35; }
+  .hist-row .t { flex: none; width: 82px; color: var(--hint); font-size: 12px; font-variant-numeric: tabular-nums; padding-top: 1px; }
+  .hist-row .hx { flex: 1; min-width: 0; }
+  .hist-row .hx i { font-style: normal; color: var(--hint); }
   .tag { font-size: 12px; color: var(--hint); }
   .res-tag { font-size: 12px; font-weight: 600; color: var(--bench); }
   .x { color: var(--hint); font-size: 20px; line-height: 1; padding: 0 4px; }
@@ -363,10 +367,45 @@
       ${s.reserve.length ? `<div class="who-div">Bench</div>` + s.reserve.map((p, i) => row(p, s.in.length + i + 1)).join("") : ""}
     </details>`;
   }
+  // История сессии: кто записался, отказался, перенёс, ушёл в запас или вернулся — и из-за кого
+  const openHist = new Set();
+  function histText(h) {
+    const you = h.uid === S.me.id;
+    const who = you ? "You" : esc(h.name || "Someone");
+    const by = h.by === S.me.id ? "you" : esc(h.byName || "someone");
+    const why = h.why ? ` <i>· ${esc(h.why)}</i>` : "";
+    const where = h.state === "in" ? "playing" : `bench #${h.pos}`;
+    switch (h.kind) {
+      case "join": return `${who} ${h.from ? `moved here from ${esc(h.from)}` : "signed up"} <i>· ${where}</i>`;
+      case "cancel": return `${who} cancelled`;
+      case "move_out": return `${who} moved to ${esc(h.to)}`;
+      case "bench": return `${who} → bench #${h.pos}` + (h.by ? ` <i>· ${by} ${h.by === S.me.id ? "have" : "has"} priority</i>` : why);
+      case "in": return `${who} ${you ? "are" : "is"} in` + (h.by ? ` <i>· ${by} freed a spot</i>` : why || ` <i>· a spot opened</i>`);
+      case "removed": return `The admin took ${you ? "you" : who} off`;
+      case "left": return `${who} left the club group <i>· sign-up dropped</i>`;
+      case "edit": return `Session changed <i>· ${esc((h.changes || []).join(", "))}</i>`;
+      case "session_cancel": return `Session cancelled by the admin`;
+    }
+    return esc(h.kind);
+  }
+  function histList(s) {
+    const h = s.history || [];
+    if (!h.length) return "";
+    const rows = h.slice(-40);
+    return `<details class="who-list" data-hid="${s.id}"${openHist.has(s.id) ? " open" : ""}>
+      <summary>History · ${h.length}</summary>
+      ${rows.map((x) => `<div class="hist-row"><span class="t">${esc(x.when)}</span><span class="hx">${histText(x)}</span></div>`).join("")}
+    </details>`;
+  }
+
   // запоминаем, какие списки раскрыты, чтобы перерисовка их не сворачивала
   document.addEventListener("toggle", (e) => {
     const d = e.target;
     if (!(d instanceof HTMLDetailsElement) || !d.classList.contains("who-list")) return;
+    if (d.dataset.hid) {
+      const id = Number(d.dataset.hid);
+      return d.open ? openHist.add(id) : openHist.delete(id);
+    }
     const id = Number(d.dataset.sid);
     d.open ? openLists.add(id) : openLists.delete(id);
   }, true);
@@ -406,6 +445,7 @@
       ${s.cancelled ? "" : court(s) + bench(s)}
       <div class="foot">${note}${btn}</div>
       ${s.cancelled ? "" : whoList(s)}
+      ${histList(s)}
     </article>`;
   }
 

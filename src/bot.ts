@@ -196,6 +196,11 @@ export function readConfig(env: Env) {
   };
 }
 
+export type Ev = { sid: number; uid?: number | null; kind: string; by?: number | null; info?: Record<string, unknown>; at?: number };
+export const EVENTS_SQL = `CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, user_id INTEGER, kind TEXT NOT NULL,
+  by_id INTEGER, info TEXT, at INTEGER NOT NULL)`;
+
 export class Ctx {
   tg: TG;
   tz: string;
@@ -298,6 +303,45 @@ export class Ctx {
       this.outboxFlush = undefined;
     })().catch((e) => console.log("outbox error", e?.stack || e));
     this.exec?.waitUntil(this.outboxFlush);
+  }
+  /**
+   * История сессий (таблица events). События копятся за срабатывание и пишутся одной пачкой — один запрос к базе.
+   * why — причина для вытеснений без конкретного человека (админ уменьшил места, сменилась группа и т. п.).
+   * moved — перенос: в новой сессии «записался» превращается в «перенёсся из …».
+   */
+  events: Ev[] = [];
+  why?: string;
+  moved?: { uid: number; sid: number; from: string };
+  private evFlush?: Promise<void>;
+  logEvent(e: Ev) {
+    this.events.push(e);
+    if (this.evFlush) return;
+    this.evFlush = new Promise<void>((r) => setTimeout(r, 100)).then(() => this.flushEvents());
+    this.exec?.waitUntil(this.evFlush);
+  }
+  async flushEvents() {
+    const rows = this.events.splice(0);
+    this.evFlush = undefined;
+    if (!rows.length) return;
+    const now = Date.now();
+    const ins = (db: D1Database) =>
+      db.batch(
+        rows.map((e) =>
+          db
+            .prepare(`INSERT INTO events(session_id,user_id,kind,by_id,info,at) VALUES(?,?,?,?,?,?)`)
+            .bind(e.sid, e.uid ?? null, e.kind, e.by ?? null, e.info ? JSON.stringify(e.info) : null, e.at ?? now),
+        ),
+      );
+    try {
+      await ins(this.db);
+    } catch {
+      try {
+        await this.db.prepare(EVENTS_SQL).run();
+        await ins(this.db);
+      } catch (err: any) {
+        console.log("events error", err?.stack || err);
+      }
+    }
   }
   defer(fn: () => Promise<unknown>) {
     const p = fn().catch((e) => console.log("deferred error", e?.stack || e));
@@ -588,7 +632,17 @@ export async function recomputeWeek(c: Ctx, week: string, actor?: { uid: number;
         .prepare(`UPDATE bookings SET state=?, updated_at=? WHERE id=? AND status='active' AND state IS ?`)
         .bind(e.state, now, e.bid, old)
         .run();
-      if (!r.meta.changes || old === null) continue; // новая заявка — человеку ответили сразу
+      if (!r.meta.changes) continue;
+      const state = e.state === "in" ? "in" : "bench";
+      if (old === null) {
+        // новая заявка — человеку ответили сразу; в историю: записался (или перенёсся сюда)
+        const mv = c.moved && c.moved.uid === e.uid && c.moved.sid === s.id ? c.moved.from : undefined;
+        c.logEvent({ sid: s.id, uid: e.uid, kind: "join", info: { state, pos: e.pos, ...(mv ? { from: mv } : {}) } });
+        continue;
+      }
+      // ушёл в запас / вернулся в состав: из-за кого (тот, кто только что записался или освободил место) или почему
+      const by = actor && actor.sid === s.id && actor.uid !== e.uid ? actor.uid : null;
+      c.logEvent({ sid: s.id, uid: e.uid, kind: state, by, info: { pos: e.pos, ...(by || !c.why ? {} : { why: c.why }) } });
       if (actor && actor.uid === e.uid && actor.sid === s.id) continue;
       // сообщения отправляем после ответа тому, кто нажал кнопку, — его клик не ждёт Telegram
       const uidTo = e.uid, bid = e.bid, pos = e.pos, inNow = e.state === "in";
@@ -1050,6 +1104,8 @@ export async function doMove(c: Ctx, uid: number, bid: number, targetSid: number
       .bind(now, bid, targetSid, uid),
   ]);
   if (!res[0].meta.changes) return "Couldn't move: that week is already full for you.";
+  c.logEvent({ sid: own.s.id, uid, kind: "move_out", info: { to: whenOf(c, t) } });
+  c.moved = { uid, sid: targetSid, from: whenOf(c, own.s) };
   await recomputeWeek(c, own.s.week, { uid, sid: own.s.id });
   await recomputeWeek(c, t.week, { uid, sid: targetSid });
   await refreshBoards(c);
@@ -1497,6 +1553,7 @@ export async function opCancel(c: Ctx, uid: number, bid: number) {
   if (!own) return { ok: false, msg: "That booking is no longer active." };
   if (cutoffBlocked(c, own.s)) return { ok: false, msg: TOO_LATE };
   await c.db.prepare(`UPDATE bookings SET status='cancelled', updated_at=? WHERE id=? AND status='active'`).bind(Date.now(), own.b.id).run();
+  c.logEvent({ sid: own.s.id, uid, kind: "cancel" });
   await recomputeWeek(c, own.s.week, { uid, sid: own.s.id });
   await refreshBoards(c);
   return { ok: true, msg: `Cancelled: ${describe(c, own.s)}`, session: own.s };
@@ -1551,6 +1608,8 @@ export async function opSetCap(c: Ctx, sid: number, n: number) {
   const s = await getSession(c, sid);
   if (!s || !(n >= 1)) return false;
   await c.db.prepare(`UPDATE sessions SET capacity=? WHERE id=?`).bind(n, sid).run();
+  if (n !== s.capacity) c.logEvent({ sid, kind: "edit", info: { changes: [`Spots: ${s.capacity} → ${n}`] } });
+  c.why = `spots ${s.capacity} → ${n}`;
   await recomputeWeek(c, s.week);
   await refreshBoards(c);
   return true;
@@ -1587,6 +1646,16 @@ export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
     .bind(next.starts_at, next.week, next.level, next.coach, next.location, next.capacity, sid)
     .run();
   if (timeChanged) await c.db.prepare(`UPDATE bookings SET reminded=0 WHERE session_id=? AND status='active'`).bind(sid).run();
+  {
+    const ch: string[] = [];
+    if (timeChanged) ch.push(`Time: ${whenOf(c, s)} → ${whenOf(c, next)}`);
+    if (next.level !== s.level) ch.push(`Level: ${s.level || "—"} → ${next.level || "—"}`);
+    if (next.coach !== s.coach) ch.push(`Coach: ${s.coach || "—"} → ${next.coach || "—"}`);
+    if (next.location !== s.location) ch.push(`Place: ${s.location || "—"} → ${next.location || "—"}`);
+    if (next.capacity !== s.capacity) ch.push(`Spots: ${s.capacity} → ${next.capacity}`);
+    c.logEvent({ sid, kind: "edit", info: { changes: ch } });
+    c.why = next.capacity !== s.capacity ? `spots ${s.capacity} → ${next.capacity}` : "session changed";
+  }
   await recomputeWeek(c, s.week);
   if (next.week !== s.week) await recomputeWeek(c, next.week);
 
@@ -1615,6 +1684,7 @@ export async function opCancelSession(c: Ctx, sid: number) {
     c.db.prepare(`UPDATE sessions SET status='cancelled' WHERE id=?`).bind(sid),
     c.db.prepare(`UPDATE bookings SET status='cancelled', updated_at=? WHERE session_id=? AND status='active'`).bind(Date.now(), sid),
   ]);
+  c.logEvent({ sid, kind: "session_cancel", info: { people: people.length } });
   for (const p of people) {
     await dm(c, p.user_id, `❌ <b>Session cancelled</b>\n\n${card(c, s)}\n\nYour weekly sign-up is free again. Pick another session in the club group or in the app.`, await appKb(c));
   }
@@ -1629,6 +1699,8 @@ export async function opRemove(c: Ctx, bid: number) {
   const bk = await c.db.prepare(`SELECT * FROM bookings WHERE id=?`).bind(bid).first<{ id: number; session_id: number; user_id: number; status: string }>();
   if (!bk || bk.status !== "active") return bk?.session_id ?? 0;
   await c.db.prepare(`UPDATE bookings SET status='cancelled', updated_at=? WHERE id=?`).bind(Date.now(), bk.id).run();
+  c.logEvent({ sid: bk.session_id, uid: bk.user_id, kind: "removed" });
+  c.why = "admin";
   const s = await getSession(c, bk.session_id);
   if (s) {
     await dm(c, bk.user_id, `ℹ️ The club admin took you off this session:\n\n${card(c, s)}`, await appKb(c));
@@ -1640,6 +1712,7 @@ export async function opRemove(c: Ctx, bid: number) {
 
 export async function opSetKind(c: Ctx, uid: number, kind: "employee" | "family") {
   await c.db.prepare(`UPDATE users SET kind=? WHERE id=?`).bind(kind, uid).run();
+  c.why = "group changed";
   const weeks = (
     await c.db
       .prepare(`SELECT DISTINCT s.week FROM bookings b JOIN sessions s ON s.id=b.session_id WHERE b.user_id=? AND b.status='active' AND s.starts_at > ?`)
@@ -2025,14 +2098,17 @@ async function cron(c: Ctx) {
     const m = await syncMember(c, p.uid);
     if (!m.changed && m.member) continue;
     if (!m.member) {
-      await c.db
-        .prepare(
-          `UPDATE bookings SET status='cancelled', updated_at=?1 WHERE user_id=?2 AND status='active'
-           AND session_id IN (SELECT id FROM sessions WHERE starts_at > ?1)`,
-        )
-        .bind(now, p.uid)
-        .run();
-    }
+      const gone = (
+        await c.db
+          .prepare(
+            `UPDATE bookings SET status='cancelled', updated_at=?1 WHERE user_id=?2 AND status='active'
+             AND session_id IN (SELECT id FROM sessions WHERE starts_at > ?1) RETURNING session_id`,
+          )
+          .bind(now, p.uid)
+          .all<{ session_id: number }>()
+      ).results;
+      for (const g of gone) c.logEvent({ sid: g.session_id, uid: p.uid, kind: "left" });
+    } else c.why = "group changed";
     const weeks = (
       await c.db
         .prepare(`SELECT DISTINCT s.week FROM bookings b JOIN sessions s ON s.id=b.session_id WHERE b.user_id=? AND s.starts_at > ?`)
@@ -2053,6 +2129,13 @@ async function cron(c: Ctx) {
     for (const w of done) pending.delete(w);
     await setSetting(c, "pending_weeks", JSON.stringify([...pending]));
     if (done.length) await refreshBoards(c);
+  }
+  await c.flushEvents(); // вытеснения и выходы из группы — в историю (запрос только если что-то было)
+
+  // история сессий: храним 90 дней, чистим раз в сутки
+  const d = new Date(now);
+  if (d.getUTCHours() === 3 && d.getUTCMinutes() < 5 && c.room(12)) {
+    await c.db.prepare(`DELETE FROM events WHERE at < ?`).bind(now - 90 * 24 * HOUR).run().catch(() => null);
   }
 
   // подстраховка: если правка списков в группе не успела выполниться — делаем сейчас

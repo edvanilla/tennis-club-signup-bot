@@ -93,6 +93,36 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
   for (const s of sessions) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
 
+  // история сессий одним запросом (таблицы может ещё не быть — тогда истории просто нет)
+  const hist = new Map<number, unknown[]>();
+  if (sessions.length) {
+    const rows = await c.db
+      .prepare(
+        `SELECT e.session_id AS sid, e.user_id AS uid, e.kind, e.by_id AS by, e.info, e.at, u.name, b.name AS byName
+         FROM events e LEFT JOIN users u ON u.id=e.user_id LEFT JOIN users b ON b.id=e.by_id
+         WHERE e.session_id IN (${sessions.map((s) => s.id).join(",")}) ORDER BY e.at, e.id LIMIT 1000`,
+      )
+      .all<{ sid: number; uid: number | null; kind: string; by: number | null; info: string | null; at: number; name: string | null; byName: string | null }>()
+      .catch(() => ({ results: [] as any[] }));
+    for (const r of rows.results) {
+      const t = fmtParts(r.at, c.tz);
+      let info: Record<string, unknown> = {};
+      try {
+        info = r.info ? JSON.parse(r.info) : {};
+      } catch {}
+      if (!hist.has(r.sid)) hist.set(r.sid, []);
+      hist.get(r.sid)!.push({
+        when: `${t.day.split(" ").slice(1).join(" ")} ${t.time}`,
+        kind: r.kind,
+        uid: r.uid,
+        name: r.name,
+        by: r.by,
+        byName: r.byName,
+        ...info,
+      });
+    }
+  }
+
   const tokens = new Map<number, string>(); // один человек встречается во многих сессиях — считаем подпись один раз
   const photo = async (id: number) => {
     if (!tokens.has(id)) tokens.set(id, await photoToken(c, id));
@@ -145,6 +175,7 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
       mine: mine ? { bid: mine.bid, state: mine.state, pos: mine.pos } : null,
       wouldPlay,
       bumps,
+      history: hist.get(s.id) ?? [],
     });
   }
 
@@ -246,8 +277,10 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
   const route = url.pathname.slice("/api/".length);
   const isAdmin = c.isAdmin(uid);
   const { member } = await syncMember(c, uid, SYNC_FRESH);
-  const reply = async (ok: boolean, msg: string, extra: Record<string, unknown> = {}) =>
-    json({ ok, msg, ...extra, state: await buildState(c, uid, member) });
+  const reply = async (ok: boolean, msg: string, extra: Record<string, unknown> = {}) => {
+    await c.flushEvents(); // чтобы только что сделанное сразу было в истории
+    return json({ ok, msg, ...extra, state: await buildState(c, uid, member) });
+  };
 
   if (!member && !isAdmin && route !== "state") return reply(false, notMember(c));
 

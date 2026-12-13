@@ -63,3 +63,15 @@ CREATE TABLE IF NOT EXISTS outbox (
   kb         TEXT,
   created_at INTEGER NOT NULL
 );
+
+-- История сессии для мини-аппа: кто записался, отказался, перенёс, ушёл в запас или вернулся и почему
+CREATE TABLE IF NOT EXISTS events (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL,
+  user_id    INTEGER,                    -- NULL — событие самой сессии (правка, отмена)
+  kind       TEXT    NOT NULL,           -- join | cancel | move_out | bench | in | removed | left | edit | session_cancel
+  by_id      INTEGER,                    -- из-за кого (вытеснил / освободил место)
+  info       TEXT,                       -- JSON с подробностями
+  at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, at);
