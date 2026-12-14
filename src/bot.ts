@@ -2009,6 +2009,18 @@ async function onMessage(c: Ctx, msg: any) {
       // без закрепления и без обновлений (бот его не запоминает). Чтобы сравнить стили и выбрать POST_STYLE.
       if (isPrivate) return c.tg.send(chat, "Send /preview in the club group.");
       const style = (args[0] || c.cfg.postStyle).toLowerCase();
+      if (style === "buttons") {
+        // диагностика: какие виды кнопок клиент показывает под сообщением бота в группе
+        const bot = await c.bot();
+        await c.tg.send(chat, "Button test: which rows do you see?", [
+          [{ text: "1 · t.me startapp link", url: `https://t.me/${bot}?startapp=s` }],
+          [{ text: "2 · t.me bot link", url: `https://t.me/${bot}` }],
+          [{ text: "3 · website link", url: "https://telegram.org" }],
+          [{ text: "4 · callback", callback_data: "my" }],
+        ]);
+        await c.tg.call("deleteMessage", { chat_id: chat, message_id: msg.message_id });
+        return;
+      }
       const mr = await monthRange(c);
       const { text, kb, rich } = await boardContent(c, { title: `${monthTitle(c.cfg.postTitle, mr.name)} · preview: ${style}`, from_ms: mr.from, to_ms: mr.to }, style);
       // plain — тот же пост обычным сообщением (без rich), чтобы сравнить, где клиенты показывают кнопки
