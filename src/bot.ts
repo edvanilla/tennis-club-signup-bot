@@ -1823,7 +1823,7 @@ Thu 18:00 | Intermediate/Advanced | Mark | Court 2 | 4</code>
 /people — everyone who used the bot: status and member tag
 /people check — ask Telegram now: each member's status and tag, and the bot's own rights
 /kind ID|@username priority|other — set priority group manually (only if the bot can't read the group)
-/preview lights|dots|table|list — in the group: try a post style (not pinned, not updated)
+/preview lights|dots|table|list|plain — in the group: try a post style (not pinned, not updated)
 /refresh — redraw sign-up messages
 /export — CSV of all sign-ups
 /whoami — your Telegram id`;
@@ -2011,7 +2011,8 @@ async function onMessage(c: Ctx, msg: any) {
       const style = (args[0] || c.cfg.postStyle).toLowerCase();
       const mr = await monthRange(c);
       const { text, kb, rich } = await boardContent(c, { title: `${monthTitle(c.cfg.postTitle, mr.name)} · preview: ${style}`, from_ms: mr.from, to_ms: mr.to }, style);
-      const r = rich ? await c.tg.sendRich(chat, rich, kb) : await c.tg.send(chat, text, kb);
+      // plain — тот же пост обычным сообщением (без rich), чтобы сравнить, где клиенты показывают кнопки
+      const r = rich && style !== "plain" ? await c.tg.sendRich(chat, rich, kb) : await c.tg.send(chat, text, kb);
       if (!r.ok) await c.tg.send(chat, `Preview failed: ${esc(r.description || "unknown error")}`);
       await c.tg.call("deleteMessage", { chat_id: chat, message_id: msg.message_id });
       return;
