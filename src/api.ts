@@ -10,16 +10,14 @@ import {
   HOUR,
   priorityNote,
   notMember,
-  type Session,
+  loadLineups,
+  patchUser,
   type TgUser,
-  computeWeek,
   signUp,
   doMove,
   getUser,
   syncMember,
   upsertUser,
-  weekSignup,
-  getSession,
   getTemplate,
   parseTemplateLine,
   groupId,
@@ -83,15 +81,9 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   const now = Date.now();
   const me = await getUser(c, uid);
   const isAdmin = c.isAdmin(uid);
-  const sessions = (
-    await c.db
-      .prepare(`SELECT * FROM sessions WHERE starts_at > ? AND starts_at < ? ORDER BY starts_at, id`)
-      .bind(now - 3 * HOUR, now + c.cfg.appWeeks * 7 * 24 * HOUR)
-      .all<Session>()
-  ).results;
-
-  const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
-  for (const s of sessions) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
+  // сессии, составы и участники — одним запросом
+  const { sessions: lineups } = await loadLineups(c, "s.starts_at > ? AND s.starts_at < ?", [now - 3 * HOUR, now + c.cfg.appWeeks * 7 * 24 * HOUR]);
+  const sessions = [...lineups.values()].map((l) => l.session);
 
   // история сессий одним запросом (таблицы может ещё не быть — тогда истории просто нет)
   const hist = new Map<number, unknown[]>();
@@ -131,7 +123,7 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
   };
   const out = [];
   for (const s of sessions) {
-    const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
+    const entries = lineups.get(s.id)?.entries ?? [];
     const person = async (e: (typeof entries)[number]) => {
       const t = fmtParts(e.at, c.tz);
       return {
@@ -141,7 +133,7 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
         // когда записался («2 Dec 14:50») и метка второй группы (тег из группы, например «Spouse») —
         // по ней видно, почему человек стоит ниже тех, кто записался позже
         when: `${t.day.split(" ").slice(1).join(" ")} ${t.time}`,
-        // тег и группа уже есть в записи (computeWeek берёт их из users одним запросом)
+        // тег и группа уже есть в записи (loadLineups берёт их из users одним запросом)
         tag: e.tag,
         ...(isAdmin ? { bid: e.bid, family: e.kind === "family" } : {}),
       };
@@ -283,7 +275,7 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
 export async function apiRoute(c: Ctx, tgUser: any, route: string, body: any): Promise<{ status: number; data: any }> {
   const json = (data: unknown, status = 200) => ({ status, data });
   const uid = tgUser.id;
-  c.dmReserve = 22; // после действия ещё строим экран мини-аппа
+  c.dmReserve = 16; // после действия ещё строим экран мини-аппа и правим пост
   await upsertUser(c, tgUser, !!tgUser.allows_write_to_pm);
 
   const isAdmin = c.isAdmin(uid);
@@ -300,14 +292,14 @@ export async function apiRoute(c: Ctx, tgUser: any, route: string, body: any): P
       return json({ state: await buildState(c, uid, member) });
 
     case "dm-ok":
-      await c.db.prepare(`UPDATE users SET dm_ok=1 WHERE id=?`).bind(uid).run();
+      await patchUser(c, uid, { dm_ok: 1 });
       return json({ ok: true });
 
     case "kind": {
       // только если статус не удалось взять из тега в группе
       const me = await getUser(c, uid);
       if (!me?.kind && ["employee", "family"].includes(body.kind)) {
-        await c.db.prepare(`UPDATE users SET kind=? WHERE id=?`).bind(body.kind, uid).run();
+        await patchUser(c, uid, { kind: body.kind });
       }
       return reply(true, "");
     }
@@ -315,13 +307,8 @@ export async function apiRoute(c: Ctx, tgUser: any, route: string, body: any): P
     case "signup": {
       const me = await getUser(c, uid);
       if (!me?.kind) return reply(false, "", { needKind: true });
-      const s = await getSession(c, Number(body.sid));
-      if (s) {
-        const other = await weekSignup(c, uid, s.week, 0, s.id);
-        if (other && other.id !== s.id) return reply(false, "You've reached the weekly limit.", { conflict: { bid: other.bid, sid: s.id } });
-      }
       const r = await signUp(c, uid, Number(body.sid));
-      return reply(r.ok, r.text);
+      return reply(r.ok, r.text, r.conflict ? { conflict: { bid: r.conflict.bid, sid: Number(body.sid) } } : {});
     }
 
     case "cancel": {

@@ -206,6 +206,17 @@ export const EVENTS_SQL = `CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, user_id INTEGER, kind TEXT NOT NULL,
   by_id INTEGER, info TEXT, at INTEGER NOT NULL)`;
 
+/** Вставить много строк как можно меньшим числом запросов (у D1 не больше 100 параметров на запрос) */
+async function insertRows(db: D1Database, head: string, rows: unknown[][]) {
+  if (!rows.length) return;
+  const step = Math.max(1, Math.floor(90 / rows[0].length));
+  for (let i = 0; i < rows.length; i += step) {
+    const part = rows.slice(i, i + step);
+    const vals = part.map((r) => `(${r.map(() => "?").join(",")})`).join(",");
+    await db.prepare(`${head} VALUES${vals}`).bind(...part.flat()).run();
+  }
+}
+
 export class Ctx {
   tg: TG;
   tz: string;
@@ -282,6 +293,14 @@ export class Ctx {
   /** Доделать работу после ответа Telegram (до ~30 с) */
   /** Значения settings, прочитанные за это срабатывание (app_url и т. п. читаются много раз) */
   memo = new Map<string, string | null>();
+  /** Все настройки читаются одним запросом при первом обращении (см. loadSettings) */
+  settingsLoad?: Promise<void>;
+  /** Участники, прочитанные за это срабатывание: свой профиль и все, кто попался в составах */
+  users = new Map<number, User>();
+  /** Telegram Serverless: выполнить правку поста отдельной фоновой задачей через sec секунд (таймеров там нет) */
+  boardTask?: (sec: number) => Promise<void>;
+  /** Кого сверили с группой без изменений — отметка времени пишется одним запросом (flushSynced) */
+  synced: number[] = [];
   /** Личные сообщения, на которые не хватило запросов: уйдут в таблицу outbox, cron отправит их позже */
   outbox: { uid: number; text: string; kb?: Keyboard }[] = [];
   private outboxFlush?: Promise<void>;
@@ -297,7 +316,11 @@ export class Ctx {
       }
       const rows = this.outbox.splice(0);
       const ins = (db: D1Database) =>
-        db.batch(rows.map((m) => db.prepare(`INSERT INTO outbox(user_id,text,kb,created_at) VALUES(?,?,?,?)`).bind(m.uid, m.text, m.kb ? JSON.stringify(m.kb) : null, Date.now())));
+        insertRows(
+          db,
+          "INSERT INTO outbox(user_id,text,kb,created_at)",
+          rows.map((m) => [m.uid, m.text, m.kb ? JSON.stringify(m.kb) : null, Date.now()]),
+        );
       try {
         await ins(this.db);
       } catch {
@@ -316,10 +339,10 @@ export class Ctx {
    */
   /**
    * Сколько запросов держать про запас, отправляя личное сообщение сразу (иначе — в outbox, cron отправит позже).
-   * Мини-аппу после действия ещё строить экран (~17 запросов), кнопке в Telegram — только ответить.
-   * В cron — большой запас: там длинные циклы.
+   * После действия остаётся: история, экран мини-аппа (3–4 запроса) и правка поста в группе (~7).
+   * В cron — запас побольше: там длинные циклы.
    */
-  dmReserve = 38;
+  dmReserve = 22;
   events: Ev[] = [];
   why?: string;
   moved?: { uid: number; sid: number; from: string };
@@ -336,12 +359,10 @@ export class Ctx {
     if (!rows.length) return;
     const now = Date.now();
     const ins = (db: D1Database) =>
-      db.batch(
-        rows.map((e) =>
-          db
-            .prepare(`INSERT INTO events(session_id,user_id,kind,by_id,info,at) VALUES(?,?,?,?,?,?)`)
-            .bind(e.sid, e.uid ?? null, e.kind, e.by ?? null, e.info ? JSON.stringify(e.info) : null, e.at ?? now),
-        ),
+      insertRows(
+        db,
+        "INSERT INTO events(session_id,user_id,kind,by_id,info,at)",
+        rows.map((e) => [e.sid, e.uid ?? null, e.kind, e.by ?? null, e.info ? JSON.stringify(e.info) : null, e.at ?? now]),
       );
     try {
       await ins(this.db);
@@ -364,10 +385,13 @@ export class Ctx {
   isAdmin(id: number) {
     return this.admins.has(id);
   }
-  async bot() {
-    if (!this.botUsername) {
+  /** Имя бота: из настроек, чтобы не спрашивать Telegram каждый раз; fresh — спросить заново (/setup) */
+  async bot(fresh = false) {
+    if (!fresh && !this.botUsername) this.botUsername = (await getSetting(this, "bot_username")) || "";
+    if (fresh || !this.botUsername) {
       const me = await this.tg.call<{ username: string }>("getMe");
       this.botUsername = me.result?.username || "";
+      if (this.botUsername) await setSetting(this, "bot_username", this.botUsername);
     }
     return this.botUsername;
   }
@@ -398,18 +422,45 @@ export function card(c: Ctx, s: Session) {
   return `<b>${esc(whenOf(c, s))}</b>\n${esc(whatOf(s))}${s.location ? `, ${esc(s.location)}` : ""}`;
 }
 
+export type User = {
+  id: number;
+  name: string;
+  username: string | null;
+  kind: string | null;
+  tag: string | null;
+  dm_ok: number;
+  synced_at: number | null;
+};
+
 export async function upsertUser(c: Ctx, u: TgUser, dmOk = false) {
-  await c.db
+  const row = await c.db
     .prepare(
       `INSERT INTO users(id,name,username,dm_ok) VALUES(?1,?2,?3,?4)
-       ON CONFLICT(id) DO UPDATE SET name=?2, username=?3, dm_ok=MAX(dm_ok,?4)`,
+       ON CONFLICT(id) DO UPDATE SET name=?2, username=?3, dm_ok=MAX(dm_ok,?4)
+       RETURNING *`,
     )
     .bind(u.id, displayName(u), u.username ?? null, dmOk ? 1 : 0)
-    .run();
+    .first<User>();
+  if (row) c.users.set(u.id, row);
 }
 
-export async function getUser(c: Ctx, id: number) {
-  return c.db.prepare(`SELECT * FROM users WHERE id=?`).bind(id).first<{ id: number; name: string; kind: string | null; tag: string | null; dm_ok: number; synced_at: number | null }>();
+export async function getUser(c: Ctx, id: number): Promise<User | null> {
+  const known = c.users.get(id);
+  if (known) return known;
+  const row = await c.db.prepare(`SELECT * FROM users WHERE id=?`).bind(id).first<User>();
+  if (row) c.users.set(id, row);
+  return row;
+}
+
+/** Изменить поля участника в базе и в памяти этого срабатывания */
+export async function patchUser(c: Ctx, id: number, set: Partial<Omit<User, "id">>) {
+  const keys = Object.keys(set) as (keyof typeof set)[];
+  await c.db
+    .prepare(`UPDATE users SET ${keys.map((k) => `${k}=?`).join(", ")} WHERE id=?`)
+    .bind(...keys.map((k) => set[k] ?? null), id)
+    .run();
+  const known = c.users.get(id);
+  if (known) Object.assign(known, set);
 }
 
 export async function getSession(c: Ctx, id: number) {
@@ -427,7 +478,9 @@ export async function groupId(c: Ctx): Promise<number | null> {
 /** Первая группа, где опубликовали список или нажали кнопку, становится группой клуба */
 async function rememberGroup(c: Ctx, chatId: number) {
   if (c.env.GROUP_ID) return;
+  if (await getSetting(c, "group_id")) return;
   await c.db.prepare(`INSERT OR IGNORE INTO settings(key,value) VALUES('group_id',?)`).bind(String(chatId)).run();
+  await loadSettings(c, true);
 }
 
 const tagList = (v: string | undefined, def: string) =>
@@ -448,7 +501,7 @@ function classifyTag(c: Ctx, tag: string | null): "employee" | "family" {
  * Проверяет, что человек состоит в группе клуба, и обновляет его статус по тегу в группе.
  * Если проверить не получилось (группа не задана или Telegram не ответил) — не блокируем.
  */
-export async function syncMember(c: Ctx, uid: number, maxAgeMs = 0) {
+export async function syncMember(c: Ctx, uid: number, maxAgeMs = 0, lazy = false) {
   const gid = await groupId(c);
   if (!gid) return { member: true, changed: false };
   if (maxAgeMs) {
@@ -464,9 +517,17 @@ export async function syncMember(c: Ctx, uid: number, maxAgeMs = 0) {
   const tag: string | null = m.tag ?? m.custom_title ?? null;
   const kind = classifyTag(c, tag);
   const before = await getUser(c, uid);
+  const changed = before?.kind !== kind;
+  // lazy (cron): если ничего не изменилось, отметку времени запишем одним запросом на всех — flushSynced
+  if (lazy && member && !changed && before && before.tag === tag) c.synced.push(uid);
   // не участнику «свежесть» не ставим, чтобы его проверяли при каждом нажатии
-  await c.db.prepare(`UPDATE users SET tag=?, kind=?, synced_at=? WHERE id=?`).bind(tag, kind, member ? Date.now() : null, uid).run();
-  return { member, changed: before?.kind !== kind };
+  else await patchUser(c, uid, { tag, kind, synced_at: member ? Date.now() : null });
+  return { member, changed };
+}
+
+async function flushSynced(c: Ctx) {
+  const ids = c.synced.splice(0);
+  if (ids.length) await c.db.prepare(`UPDATE users SET synced_at=? WHERE id IN (${ids.map(Number).join(",")})`).bind(Date.now()).run();
 }
 
 /**
@@ -531,7 +592,7 @@ async function dm(c: Ctx, uid: number, text: string, kb?: Keyboard) {
   if (!u?.dm_ok) return false;
   const r = await c.tg.send(uid, text, kb, isQuiet(c) ? { disable_notification: true } : {});
   if (!r.ok && /blocked|deactivated|chat not found/i.test(r.description || "")) {
-    await c.db.prepare(`UPDATE users SET dm_ok=0 WHERE id=?`).bind(uid).run();
+    await patchUser(c, uid, { dm_ok: 0 });
   }
   return r.ok;
 }
@@ -569,35 +630,74 @@ export function shortLevel(level: string | null) {
 
 // ───────────────────────── расчёт состава ─────────────────────────
 
-/** Считает состав всех сессий недели по правилам приоритета. Ничего не пишет в базу. */
-export async function computeWeek(c: Ctx, week: string) {
+type Lineup = { session: Session; entries: Entry[] };
+
+/**
+ * Читает сессии вместе с заявками и участниками одним запросом и считает состав каждой по правилам приоритета.
+ * where — условие по таблице sessions (s). Ничего не пишет в базу. Состав сессии зависит только от её собственных
+ * заявок, поэтому читать можно любой набор: неделю, месяц для поста, весь экран мини-аппа.
+ * У отменённых сессий состав пустой. stored — сохранённое в базе место каждой заявки (in | reserve | ещё не считали).
+ */
+export async function loadLineups(c: Ctx, where: string, args: unknown[]) {
   const now = Date.now();
-  const sessions = (
-    await c.db.prepare(`SELECT * FROM sessions WHERE week=? AND status='open' ORDER BY starts_at, id`).bind(week).all<Session>()
-  ).results;
-  const rows = (
+  type Raw = Session & {
+    bid: number | null;
+    b_at: number;
+    b_state: string | null;
+    u_id: number | null;
+    u_name: string;
+    u_username: string | null;
+    u_kind: string | null;
+    u_tag: string | null;
+    u_dm_ok: number;
+    u_synced_at: number | null;
+  };
+  const raw = (
     await c.db
       .prepare(
-        `SELECT b.id AS bid, b.session_id AS sid, b.user_id AS uid, b.created_at, b.state, u.name, u.kind, u.tag
-         FROM bookings b JOIN sessions s ON s.id=b.session_id JOIN users u ON u.id=b.user_id
-         WHERE s.week=? AND s.status='open' AND b.status='active'`,
+        `SELECT s.*, b.id AS bid, b.created_at AS b_at, b.state AS b_state, u.id AS u_id, u.name AS u_name,
+           u.username AS u_username, u.kind AS u_kind, u.tag AS u_tag, u.dm_ok AS u_dm_ok, u.synced_at AS u_synced_at
+         FROM sessions s
+         LEFT JOIN bookings b ON b.session_id=s.id AND b.status='active' AND s.status='open'
+         LEFT JOIN users u ON u.id=b.user_id
+         WHERE ${where} ORDER BY s.starts_at, s.id`,
       )
-      .bind(week)
-      .all<{ bid: number; sid: number; uid: number; created_at: number; state: string | null; name: string; kind: string | null; tag: string | null }>()
+      .bind(...args)
+      .all<Raw>()
   ).results;
 
-  const result = new Map<number, { session: Session; entries: Entry[] }>();
+  type Row = { bid: number; uid: number; name: string; kind: string | null; tag: string | null; created_at: number; state: string | null };
+  const groups = new Map<number, { session: Session; list: Row[] }>();
   const stored = new Map<number, string | null>();
+  for (const r of raw) {
+    let g = groups.get(r.id);
+    if (!g) {
+      const { id, starts_at, week, level, coach, location, capacity, status } = r;
+      groups.set(r.id, (g = { session: { id, starts_at, week, level, coach, location, capacity, status }, list: [] }));
+    }
+    if (r.bid === null || r.u_id === null) continue;
+    stored.set(r.bid, r.b_state);
+    g.list.push({ bid: r.bid, uid: r.u_id, name: r.u_name, kind: r.u_kind, tag: r.u_tag, created_at: r.b_at, state: r.b_state });
+    // заодно запоминаем участников: личным сообщениям не придётся читать каждого отдельно
+    if (!c.users.has(r.u_id))
+      c.users.set(r.u_id, {
+        id: r.u_id,
+        name: r.u_name,
+        username: r.u_username,
+        kind: r.u_kind,
+        tag: r.u_tag,
+        dm_ok: r.u_dm_ok,
+        synced_at: r.u_synced_at,
+      });
+  }
 
-  type Row = (typeof rows)[number];
   const byPriority = (a: Row, b: Row) =>
     (a.kind === "family" ? 1 : 0) - (b.kind === "family" ? 1 : 0) ||
     a.created_at - b.created_at ||
     a.bid - b.bid;
 
-  for (const s of sessions) {
-    const list = rows.filter((r) => r.sid === s.id);
-    for (const r of list) stored.set(r.bid, r.state);
+  const sessions = new Map<number, Lineup>();
+  for (const { session: s, list } of groups.values()) {
     const started = s.starts_at <= now;
     const frozen = started || s.starts_at - now <= c.lock;
     let ordered: Row[];
@@ -622,65 +722,95 @@ export async function computeWeek(c: Ctx, week: string) {
       at: r.created_at,
       tag: r.kind === "family" ? r.tag || c.cfg.other : null,
     }));
-    result.set(s.id, { session: s, entries });
+    sessions.set(s.id, { session: s, entries });
   }
-  return { sessions: result, stored };
+  return { sessions, stored };
 }
 
+const loadWeeks = (c: Ctx, weeks: string[]) => loadLineups(c, `s.week IN (${weeks.map(() => "?").join(",")})`, weeks);
+/** Вся неделя, в которой лежит сессия */
+const loadWeekOf = (c: Ctx, sid: number) => loadLineups(c, `s.week = (SELECT week FROM sessions WHERE id=?)`, [sid]);
+
 /**
- * Пересчитывает неделю, сохраняет изменения и пишет людям, чей статус поменялся.
- * actor — тот, кто только что сам что-то сделал: ему про эту сессию не пишем, он видит ответ сразу.
+ * Пересчитывает недели, сохраняет изменения и пишет людям, чей статус поменялся. Один запрос, если
+ * ничего не изменилось; иначе три: прочитать недели, записать новые места, прочитать ещё раз для проверки.
+ * actor — тот, кто только что сам что-то сделал (sids — в каких сессиях): ему про них не пишем, он видит ответ сразу.
  */
-export async function recomputeWeek(c: Ctx, week: string, actor?: { uid: number; sid: number }) {
-  const { sessions, stored } = await computeWeek(c, week);
-  const now = Date.now();
-  for (const { session: s, entries } of sessions.values()) {
-    if (s.starts_at <= now) continue;
-    for (const e of entries) {
-      const old = stored.get(e.bid) ?? null;
-      if (old === e.state) continue;
-      const r = await c.db
-        .prepare(`UPDATE bookings SET state=?, updated_at=? WHERE id=? AND status='active' AND state IS ?`)
-        .bind(e.state, now, e.bid, old)
-        .run();
-      if (!r.meta.changes) continue;
-      const state = e.state === "in" ? "in" : "bench";
-      if (old === null) {
-        // новая заявка — человеку ответили сразу; в историю: записался (или перенёсся сюда)
-        const mv = c.moved && c.moved.uid === e.uid && c.moved.sid === s.id ? c.moved.from : undefined;
-        c.logEvent({ sid: s.id, uid: e.uid, kind: "join", info: { state, pos: e.pos, ...(mv ? { from: mv } : {}) } });
-        continue;
+export async function recomputeWeek(c: Ctx, week: string | string[], actor?: { uid: number; sids: number[] }) {
+  const weeks = [...new Set([week].flat())];
+  type Move = { s: Session; e: Entry; old: string | null };
+  const net = new Map<number, Move>(); // что в итоге изменили именно мы: место до и после
+  let { sessions, stored } = await loadWeeks(c, weeks);
+  // Между чтением и записью мог вклиниться другой человек, и наши места уже неверны. Поэтому после записи читаем ещё раз
+  // и правим, пока не сойдётся: тот, кто записал последним, видит всё. Обычно хватает одного повторного чтения.
+  for (let round = 0; round < 5; round++) {
+    const now = Date.now();
+    const moved: Move[] = [];
+    for (const { session: s, entries } of sessions.values()) {
+      if (s.starts_at <= now) continue;
+      for (const e of entries) {
+        const old = stored.get(e.bid) ?? null;
+        if (old !== e.state) moved.push({ s, e, old });
       }
-      // ушёл в запас / вернулся в состав: из-за кого (тот, кто только что записался или освободил место) или почему
-      const by = actor && actor.sid === s.id && actor.uid !== e.uid ? actor.uid : null;
-      c.logEvent({ sid: s.id, uid: e.uid, kind: state, by, info: { pos: e.pos, ...(by || !c.why ? {} : { why: c.why }) } });
-      if (actor && actor.uid === e.uid && actor.sid === s.id) continue;
-      // сообщения отправляем после ответа тому, кто нажал кнопку, — его клик не ждёт Telegram
-      const uidTo = e.uid, bid = e.bid, pos = e.pos, inNow = e.state === "in";
-      c.defer(async () => {
-        if (inNow) {
-          await dm(c, uidTo, `🎾 <b>You're in!</b> A spot opened up.\n\n${card(c, s)}`, await sessionKb(c, bid));
-        } else {
-          await dm(
-            c,
-            uidTo,
-            `⚠️ <b>You're on the bench now</b>, #${pos} in line\n\n${card(c, s)}\n\n` +
-              `${cap(c.cfg.prioPlural)} have priority when a session is full. If a spot opens, you're back in automatically.`,
-            await sessionKb(c, bid, true),
-          );
-        }
-      });
     }
+    if (!moved.length) break;
+    // Пишем только тем, чьё место в базе всё ещё такое, каким мы его прочитали: если параллельный запрос
+    // успел раньше, он и сообщит человеку об этом. RETURNING говорит, какие строки изменили именно мы.
+    const ids = (f: (m: Move) => boolean) => moved.filter(f).map((m) => Number(m.e.bid)).join(",") || "NULL";
+    const rows = (
+      await c.db
+        .prepare(
+          `UPDATE bookings SET state=CASE WHEN id IN (${ids((m) => m.e.state === "in")}) THEN 'in' ELSE 'reserve' END, updated_at=?
+           WHERE status='active' AND (
+             (state IS NULL AND id IN (${ids((m) => m.old === null)}))
+             OR (state='in' AND id IN (${ids((m) => m.old === "in")}))
+             OR (state='reserve' AND id IN (${ids((m) => m.old === "reserve")})))
+           RETURNING id`,
+        )
+        .bind(now)
+        .all<{ id: number }>()
+    ).results;
+    const done = new Set(rows.map((r) => r.id));
+    for (const m of moved) if (done.has(m.e.bid)) net.set(m.e.bid, { ...m, old: net.has(m.e.bid) ? net.get(m.e.bid)!.old : m.old });
+    ({ sessions, stored } = await loadWeeks(c, weeks));
+  }
+
+  for (const { s, e, old } of net.values()) {
+    if (old === e.state) continue; // туда и обратно за одно действие — сообщать не о чем
+    const acted = !!actor?.sids.includes(s.id);
+    const state = e.state === "in" ? "in" : "bench";
+    if (old === null) {
+      // новая заявка — человеку ответили сразу; в историю: записался (или перенёсся сюда)
+      const mv = c.moved && c.moved.uid === e.uid && c.moved.sid === s.id ? c.moved.from : undefined;
+      c.logEvent({ sid: s.id, uid: e.uid, kind: "join", info: { state, pos: e.pos, ...(mv ? { from: mv } : {}) } });
+      continue;
+    }
+    // ушёл в запас / вернулся в состав: из-за кого (тот, кто только что записался или освободил место) или почему
+    const by = actor && acted && actor.uid !== e.uid ? actor.uid : null;
+    c.logEvent({ sid: s.id, uid: e.uid, kind: state, by, info: { pos: e.pos, ...(by || !c.why ? {} : { why: c.why }) } });
+    if (acted && actor!.uid === e.uid) continue;
+    // сообщения отправляем после ответа тому, кто нажал кнопку, — его клик не ждёт Telegram
+    c.defer(async () => {
+      if (e.state === "in") {
+        await dm(c, e.uid, `🎾 <b>You're in!</b> A spot opened up.\n\n${card(c, s)}`, await sessionKb(c, e.bid));
+      } else {
+        await dm(
+          c,
+          e.uid,
+          `⚠️ <b>You're on the bench now</b>, #${e.pos} in line\n\n${card(c, s)}\n\n` +
+            `${cap(c.cfg.prioPlural)} have priority when a session is full. If a spot opens, you're back in automatically.`,
+          await sessionKb(c, e.bid, true),
+        );
+      }
+    });
   }
   return sessions;
 }
 
 export async function statusOf(c: Ctx, sid: number, uid: number) {
-  const s = await getSession(c, sid);
-  if (!s) return null;
-  const w = await computeWeek(c, s.week);
-  const e = w.sessions.get(sid)?.entries.find((x) => x.uid === uid);
-  return e ? { session: s, entry: e } : null;
+  const l = (await loadLineups(c, "s.id=?", [sid])).sessions.get(sid);
+  const entry = l?.entries.find((x) => x.uid === uid);
+  return l && entry ? { session: l.session, entry } : null;
 }
 
 function statusText(c: Ctx, s: Session, e: Entry, short = false) {
@@ -696,11 +826,15 @@ function statusText(c: Ctx, s: Session, e: Entry, short = false) {
 /** Записать человека на сессию (статус сотрудник/Family уже известен) */
 export async function signUp(c: Ctx, uid: number, sid: number) {
   const now = Date.now();
-  const s = await getSession(c, sid);
+  // одним чтением: сама сессия и записи человека на этой неделе
+  const { sessions } = await loadWeekOf(c, sid);
+  const s = sessions.get(sid)?.session;
   if (!s || s.status !== "open") return { ok: false, text: "This session was cancelled." };
   if (s.starts_at <= now) return { ok: false, text: "This session has already started." };
-  const other = await weekSignup(c, uid, s.week, 0, sid);
-  if (other && other.id !== sid) return { ok: false, text: "You've reached the weekly limit.", conflict: other, session: s };
+  const own = [...sessions.values()].flatMap((l) => l.entries.filter((e) => e.uid === uid).map((e) => ({ ...l.session, bid: e.bid })));
+  if (c.cfg.maxPerWeek > 0 && own.length >= c.cfg.maxPerWeek && !own.some((o) => o.id === sid))
+    return { ok: false, text: "You've reached the weekly limit.", conflict: own[0], session: s };
+  // лимит и дубль проверяются ещё раз внутри самой вставки: два быстрых нажатия не дадут две записи
   await c.db
     .prepare(
       `INSERT INTO bookings(session_id,user_id,status,created_at,updated_at)
@@ -712,11 +846,11 @@ export async function signUp(c: Ctx, uid: number, sid: number) {
     .bind(sid, uid, now, s.week, c.cfg.maxPerWeek)
     .run()
     .catch(() => null);
-  await recomputeWeek(c, s.week, { uid, sid });
-  const st = await statusOf(c, sid, uid);
+  const after = await recomputeWeek(c, s.week, { uid, sids: [sid] });
+  const e = after.get(sid)?.entries.find((x) => x.uid === uid);
   await refreshBoards(c);
-  if (!st) return { ok: false, text: "Couldn't sign you up. Please try again." };
-  return { ok: true, text: statusText(c, s, st.entry), short: statusText(c, s, st.entry, true), state: st.entry.state };
+  if (!e) return { ok: false, text: "Couldn't sign you up. Please try again." };
+  return { ok: true, text: statusText(c, s, e), short: statusText(c, s, e, true), state: e.state };
 }
 
 // ───────────────────────── доска в группе ─────────────────────────
@@ -727,14 +861,8 @@ export async function boardContent(
   style: string = c.cfg.postStyle,
 ) {
   const now = Date.now();
-  const all = (
-    await c.db
-      .prepare(`SELECT * FROM sessions WHERE starts_at >= ?1 AND (?2 IS NULL OR starts_at < ?2) ORDER BY starts_at, id`)
-      .bind(board.from_ms, board.to_ms)
-      .all<Session>()
-  ).results;
-  const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
-  for (const s of all) if (!weeks.has(s.week)) weeks.set(s.week, await computeWeek(c, s.week));
+  const { sessions: lineups } = await loadLineups(c, "s.starts_at >= ?1 AND (?2 IS NULL OR s.starts_at < ?2)", [board.from_ms, board.to_ms]);
+  const all = [...lineups.values()].map((l) => l.session);
 
   const head = [`${c.cfg.iconOpen ? c.cfg.iconOpen + " " : ""}<b>${esc(board.title || c.cfg.postTitle)}</b>`, ""];
   // Каждая сессия — сворачиваемая цитата: первая строка — день, время, уровень и места,
@@ -764,7 +892,7 @@ export async function boardContent(
   const descOf = (s: Session) => [s.level, s.coach, s.location].filter(Boolean).map((t) => esc(String(t))).join(" · ");
 
   for (const s of all) {
-    const entries = weeks.get(s.week)?.sessions.get(s.id)?.entries ?? [];
+    const entries = lineups.get(s.id)?.entries ?? [];
     const ins = entries.filter((e) => e.state === "in");
     const res = entries.filter((e) => e.state === "reserve");
     // прошедшие (и отменённые прошедшие) — одной короткой строкой в свёрнутый блок
@@ -996,15 +1124,19 @@ export async function refreshBoards(c: Ctx) {
   const now = Date.now();
   await setSetting(c, "boards_dirty_at", String(now));
   const last = Number((await getSetting(c, "boards_edit_at")) || 0);
-  if (now - last >= c.cfg.editGap) return c.defer(() => flushBoards(c));
+  const wait = Math.max(0, last + c.cfg.editGap - now);
+  // без таймеров: правку делает фоновая задача; если записались сразу несколько человек, правка будет одна
+  if (c.boardTask) return void (await c.boardTask(Math.ceil(wait / 1000)));
+  if (!wait) return c.defer(() => flushBoards(c));
   c.defer(async () => {
-    await sleep(Math.max(0, last + c.cfg.editGap - now) + 300);
+    await sleep(wait + 300);
     await flushBoards(c);
   });
 }
 
 export async function flushBoards(c: Ctx) {
   const now = Date.now();
+  await loadSettings(c, true); // свежие отметки: пока мы ждали, пост мог поправить другой запрос
   const dirty = Number((await getSetting(c, "boards_dirty_at")) || 0);
   const last = Number((await getSetting(c, "boards_edit_at")) || 0);
   if (dirty <= last || now - last < c.cfg.editGap) return;
@@ -1017,12 +1149,14 @@ export async function flushBoards(c: Ctx) {
     const ins = await c.db.prepare(`INSERT OR IGNORE INTO settings(key,value) VALUES('boards_edit_at',?)`).bind(String(now)).run();
     if (!ins.meta.changes) return;
   }
+  c.memo.set("boards_edit_at", String(now));
   const retry = await editBoards(c);
   if (retry) {
     // правка не прошла: следующая попытка — сразу после паузы, и список по-прежнему «грязный»
     const at = Date.now() + retry;
     await setSetting(c, "boards_edit_at", String(at - c.cfg.editGap));
     await setSetting(c, "boards_dirty_at", String(at));
+    if (c.boardTask) return void (await c.boardTask(Math.ceil(retry / 1000)));
     c.defer(async () => {
       await sleep(Math.min(retry + 500, 25000));
       await flushBoards(c);
@@ -1054,12 +1188,11 @@ async function myView(c: Ctx, uid: number) {
       kb: [[...appBtn, { text: "🔄 Refresh", callback_data: "my" }]] as Keyboard,
     };
   }
-  const weeks = new Map<string, Awaited<ReturnType<typeof computeWeek>>>();
+  const { sessions: lineups } = await loadLineups(c, `s.id IN (${rows.map((r) => Number(r.id)).join(",")})`, []);
   const lines = ["<b>Your sessions</b>"];
   const kb: Keyboard = [];
   for (const r of rows) {
-    if (!weeks.has(r.week)) weeks.set(r.week, await computeWeek(c, r.week));
-    const e = weeks.get(r.week)!.sessions.get(r.id)?.entries.find((x) => x.bid === r.bid);
+    const e = lineups.get(r.id)?.entries.find((x) => x.bid === r.bid);
     const bench = e?.state === "reserve";
     lines.push("", `${bench ? "📝" : "✅"} ${card(c, r)}${bench ? `\n#${e!.pos} on the bench` : ""}`);
     kb.push([
@@ -1072,11 +1205,14 @@ async function myView(c: Ctx, uid: number) {
 }
 
 export async function ownBooking(c: Ctx, bid: number, uid: number) {
-  const b = await c.db.prepare(`SELECT * FROM bookings WHERE id=?`).bind(bid).first<{ id: number; session_id: number; user_id: number; status: string }>();
-  if (!b || b.user_id !== uid || b.status !== "active") return null;
-  const s = await getSession(c, b.session_id);
-  if (!s || s.status !== "open" || s.starts_at <= Date.now()) return null;
-  return { b, s };
+  const r = await c.db
+    .prepare(
+      `SELECT s.*, b.id AS bid FROM bookings b JOIN sessions s ON s.id=b.session_id
+       WHERE b.id=? AND b.user_id=? AND b.status='active' AND s.status='open' AND s.starts_at > ?`,
+    )
+    .bind(bid, uid, Date.now())
+    .first<Session & { bid: number }>();
+  return r ? { b: { id: r.bid }, s: r as Session } : null;
 }
 
 export const cutoffBlocked = (c: Ctx, s: Session) => c.cutoff > 0 && s.starts_at - Date.now() < c.cutoff;
@@ -1106,12 +1242,14 @@ export async function doMove(c: Ctx, uid: number, bid: number, targetSid: number
   const t = await getSession(c, targetSid);
   if (!t || t.status !== "open" || t.starts_at <= Date.now()) return "That session is no longer available.";
   const now = Date.now();
+  // старую запись снимаем, только если новая появилась именно сейчас (created_at): иначе «не вышло» оставило бы без места
   const res = await c.db.batch([
     c.db
       .prepare(
         `INSERT INTO bookings(session_id,user_id,status,created_at,updated_at)
          SELECT ?1, ?2, 'active', ?3, ?3
-         WHERE NOT EXISTS (SELECT 1 FROM bookings WHERE session_id=?1 AND user_id=?2 AND status='active')
+         WHERE EXISTS (SELECT 1 FROM bookings WHERE id=?5 AND status='active')
+           AND NOT EXISTS (SELECT 1 FROM bookings WHERE session_id=?1 AND user_id=?2 AND status='active')
            AND (?6 = 0 OR (SELECT COUNT(*) FROM bookings b JOIN sessions s2 ON s2.id=b.session_id
                 WHERE b.user_id=?2 AND b.status='active' AND s2.status='open' AND s2.week=?4 AND b.id<>?5) < ?6)`,
       )
@@ -1119,18 +1257,17 @@ export async function doMove(c: Ctx, uid: number, bid: number, targetSid: number
     c.db
       .prepare(
         `UPDATE bookings SET status='cancelled', updated_at=?1 WHERE id=?2 AND status='active'
-         AND EXISTS (SELECT 1 FROM bookings WHERE session_id=?3 AND user_id=?4 AND status='active' AND id<>?2)`,
+         AND EXISTS (SELECT 1 FROM bookings WHERE session_id=?3 AND user_id=?4 AND status='active' AND id<>?2 AND created_at=?1)`,
       )
       .bind(now, bid, targetSid, uid),
   ]);
   if (!res[0].meta.changes) return "Couldn't move: that week is already full for you.";
   c.logEvent({ sid: own.s.id, uid, kind: "move_out", info: { to: whenOf(c, t) } });
   c.moved = { uid, sid: targetSid, from: whenOf(c, own.s) };
-  await recomputeWeek(c, own.s.week, { uid, sid: own.s.id });
-  await recomputeWeek(c, t.week, { uid, sid: targetSid });
+  const after = await recomputeWeek(c, [own.s.week, t.week], { uid, sids: [own.s.id, targetSid] });
   await refreshBoards(c);
-  const st = await statusOf(c, targetSid, uid);
-  return `Moved from ${whenOf(c, own.s)}.\n\n` + (st ? statusText(c, t, st.entry) : "");
+  const e = after.get(targetSid)?.entries.find((x) => x.uid === uid);
+  return `Moved from ${whenOf(c, own.s)}.\n\n` + (e ? statusText(c, t, e) : "");
 }
 
 // ───────────────────────── обработчики ─────────────────────────
@@ -1259,7 +1396,7 @@ async function overlayView(c: Ctx, uid: number, sid: number, confirmCancel = fal
   if (s.status !== "open") return { text: `${head}\n\n❌ This session is cancelled.`, kb: [back] };
   if (s.starts_at <= Date.now()) return { text: `${head}\n\nThis session has already started.`, kb: [back] };
 
-  const entries = (await computeWeek(c, s.week)).sessions.get(sid)?.entries ?? [];
+  const entries = (await loadLineups(c, "s.id=?", [sid])).sessions.get(sid)?.entries ?? [];
   const ins = entries.filter((e) => e.state === "in");
   const res = entries.filter((e) => e.state === "reserve");
   const locked = s.starts_at - Date.now() <= c.lock;
@@ -1401,7 +1538,7 @@ async function onPrivateCallback(c: Ctx, cb: any, data: string) {
   if (cmd === "k") {
     const user = await getUser(c, u.id);
     if (!user?.kind) {
-      await c.db.prepare(`UPDATE users SET kind=? WHERE id=?`).bind(a === "f" ? "family" : "employee", u.id).run();
+      await patchUser(c, u.id, { kind: a === "f" ? "family" : "employee" });
     }
     await c.tg.answer(cb.id);
     const sid = Number(b);
@@ -1496,8 +1633,7 @@ async function startParam(c: Ctx, u: TgUser, chat: number, param: string) {
 export async function adminList(c: Ctx, sid: number) {
   const s = await getSession(c, sid);
   if (!s) return { text: "Session not found.", kb: [] as Keyboard };
-  const w = await computeWeek(c, s.week);
-  const entries = w.sessions.get(sid)?.entries ?? [];
+  const entries = (await loadLineups(c, "s.id=?", [sid])).sessions.get(sid)?.entries ?? [];
   const info = new Map<number, { username: string | null; kind: string | null }>();
   for (const e of entries) {
     const r = await c.db.prepare(`SELECT username, kind FROM users WHERE id=?`).bind(e.uid).first<{ username: string | null; kind: string | null }>();
@@ -1519,20 +1655,38 @@ export async function adminList(c: Ctx, sid: number) {
   return { text: lines.join("\n"), kb };
 }
 
-export async function addSession(c: Ctx, when: number, level: string | null, coach: string | null, location: string | null, cap: number) {
-  const dup = await c.db
-    .prepare(`SELECT id FROM sessions WHERE starts_at=? AND IFNULL(level,'')=IFNULL(?,'') AND status='open'`)
-    .bind(when, level)
-    .first<{ id: number }>();
-  if (dup) return { id: dup.id, dup: true };
-  const r = await c.db
-    .prepare(
-      `INSERT INTO sessions(starts_at,week,level,coach,location,capacity,status,created_at)
-       VALUES(?,?,?,?,?,?,'open',?) RETURNING id`,
-    )
-    .bind(when, weekKey(when, c.tz, c.cfg.weekStart), level, coach, location, cap, Date.now())
-    .first<{ id: number }>();
-  return { id: r!.id, dup: false };
+type NewSession = { when: number; level: string | null; coach: string | null; location: string | null; cap: number };
+
+/** Добавить сессии. Уже существующие (то же время и уровень) не дублируются — вернётся их номер и dup. */
+export async function addSessions(c: Ctx, list: NewSession[]) {
+  if (!list.length) return [];
+  const key = (when: number, level: string | null) => `${when}|${level ?? ""}`;
+  const times = list.map((x) => x.when);
+  const read = async () =>
+    new Map(
+      (
+        await c.db
+          .prepare(`SELECT id, starts_at, level FROM sessions WHERE status='open' AND starts_at BETWEEN ? AND ? ORDER BY id DESC`)
+          .bind(Math.min(...times), Math.max(...times))
+          .all<{ id: number; starts_at: number; level: string | null }>()
+      ).results.map((r) => [key(r.starts_at, r.level), r.id]),
+    );
+  const before = await read();
+  const fresh = new Map<string, NewSession>();
+  for (const x of list) if (!before.has(key(x.when, x.level)) && !fresh.has(key(x.when, x.level))) fresh.set(key(x.when, x.level), x);
+  if (fresh.size) {
+    await insertRows(
+      c.db,
+      "INSERT INTO sessions(starts_at,week,level,coach,location,capacity,status,created_at)",
+      [...fresh.values()].map((x) => [x.when, weekKey(x.when, c.tz, c.cfg.weekStart), x.level, x.coach, x.location, x.cap, "open", Date.now()]),
+    );
+  }
+  const after = fresh.size ? await read() : before;
+  return list.map((x) => {
+    const k = key(x.when, x.level);
+    const isNew = fresh.get(k) === x;
+    return { id: after.get(k)!, dup: !isNew };
+  });
 }
 
 /** «Wed 19:00 | Beginners | Anna | Court 1 | 4» → данные строки шаблона */
@@ -1548,23 +1702,38 @@ export function parseTemplateLine(line: string, defCap: number) {
 }
 
 export async function getTemplate(c: Ctx) {
-  const r = await c.db.prepare(`SELECT value FROM settings WHERE key='template'`).first<{ value: string }>();
-  return r?.value || c.cfg.template;
+  return (await getSetting(c, "template")) || c.cfg.template;
 }
 
 
 // ───────────────────────── операции (общие для команд и мини-аппа) ─────────────────────────
 
+/**
+ * Прочитать все настройки разом. Их немного (адрес мини-аппа, группа, отметки о правке поста), а нужны они
+ * в каждом срабатывании. Номера личных карточек (eph:…) копятся по числу людей — их читаем отдельно.
+ */
+async function loadSettings(c: Ctx, fresh = false) {
+  if (fresh || !c.settingsLoad) {
+    c.settingsLoad = (async () => {
+      const rows = (await c.db.prepare(`SELECT key, value FROM settings WHERE key NOT LIKE 'eph:%'`).all<{ key: string; value: string }>()).results;
+      c.memo = new Map(rows.map((r) => [r.key, r.value]));
+    })();
+  }
+  await c.settingsLoad;
+}
+
 export async function getSetting(c: Ctx, key: string) {
-  if (c.memo.has(key)) return c.memo.get(key)!;
+  if (!key.startsWith("eph:")) {
+    await loadSettings(c);
+    return c.memo.get(key) ?? null;
+  }
   const r = await c.db.prepare(`SELECT value FROM settings WHERE key=?`).bind(key).first<{ value: string }>();
-  if (key === "app_url" || key === "group_id" || key === "bot_username") c.memo.set(key, r?.value ?? null);
   return r?.value ?? null;
 }
 
 export async function setSetting(c: Ctx, key: string, value: string) {
-  if (c.memo.has(key)) c.memo.set(key, value);
   await c.db.prepare(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).bind(key, value).run();
+  c.memo.set(key, value);
 }
 
 /** Отменить свою заявку */
@@ -1574,7 +1743,7 @@ export async function opCancel(c: Ctx, uid: number, bid: number) {
   if (cutoffBlocked(c, own.s)) return { ok: false, msg: TOO_LATE };
   await c.db.prepare(`UPDATE bookings SET status='cancelled', updated_at=? WHERE id=? AND status='active'`).bind(Date.now(), own.b.id).run();
   c.logEvent({ sid: own.s.id, uid, kind: "cancel" });
-  await recomputeWeek(c, own.s.week, { uid, sid: own.s.id });
+  await recomputeWeek(c, own.s.week, { uid, sids: [own.s.id] });
   await refreshBoards(c);
   return { ok: true, msg: `Cancelled: ${describe(c, own.s)}`, session: own.s };
 }
@@ -1582,15 +1751,16 @@ export async function opCancel(c: Ctx, uid: number, bid: number) {
 /** Создать сессии по шаблону на n недель, начиная с недели, где лежит base */
 export async function opCreateWeeks(c: Ctx, base: number, n: number) {
   const tpl = (await getTemplate(c)).split("\n").map((l) => parseTemplateLine(l, c.defaultCap)).filter(Boolean) as NonNullable<ReturnType<typeof parseTemplateLine>>[];
-  const out: string[] = [];
+  const list: NewSession[] = [];
   for (let i = 0; i < n; i++) {
     const first = weekKey(base + i * 7 * 24 * HOUR, c.tz, c.cfg.weekStart);
     for (const t of tpl) {
       const when = weekdayTime(first, t.day, t.hh, t.mm, c.tz, c.cfg.weekStart);
-      const r = await addSession(c, when, t.level, t.coach, t.location, t.cap);
-      out.push(`#${r.id} ${fmt(when, c.tz)} · ${t.level ?? ""}${r.dup ? " (already existed)" : ""}`);
+      list.push({ when, level: t.level, coach: t.coach, location: t.location, cap: t.cap });
     }
   }
+  const added = await addSessions(c, list);
+  const out = list.map((x, i) => `#${added[i].id} ${fmt(x.when, c.tz)} · ${x.level ?? ""}${added[i].dup ? " (already existed)" : ""}`);
   await refreshBoards(c);
   return out;
 }
@@ -1607,6 +1777,7 @@ export async function opSetTemplate(c: Ctx, text: string) {
 export async function opAddLines(c: Ctx, lines: string[]) {
   const ok: string[] = [];
   const bad: string[] = [];
+  const list: NewSession[] = [];
   for (const line of lines) {
     const p = line.split("|").map((x) => x.trim());
     const when = parseLocal(p[0], c.tz);
@@ -1617,9 +1788,12 @@ export async function opAddLines(c: Ctx, lines: string[]) {
       continue;
     }
     const [, level = null, coach = null, location = null] = p;
-    const r = await addSession(c, when, level || null, coach || null, location || null, cap);
-    ok.push(`#${r.id} ${fmt(when, c.tz)} · ${[level, coach, location].filter(Boolean).join(" · ")} · ${cap === 1 ? "1 spot" : `${cap} spots`}${r.dup ? " (already existed)" : ""}`);
+    list.push({ when, level: level || null, coach: coach || null, location: location || null, cap });
   }
+  (await addSessions(c, list)).forEach((r, i) => {
+    const x = list[i];
+    ok.push(`#${r.id} ${fmt(x.when, c.tz)} · ${[x.level, x.coach, x.location].filter(Boolean).join(" · ")} · ${x.cap === 1 ? "1 spot" : `${x.cap} spots`}${r.dup ? " (already existed)" : ""}`);
+  });
   await refreshBoards(c);
   return { ok, bad };
 }
@@ -1646,7 +1820,7 @@ type SessionEdit = { when?: number; level?: string | null; coach?: string | null
 
 /** Изменить сессию, не теряя записей: все записавшиеся получают сообщение, в группе — объявление */
 export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
-  c.dmReserve = Math.max(c.dmReserve, 38); // рассылка всем записавшимся — держим большой запас, остальное в outbox
+  c.dmReserve = Math.max(c.dmReserve, 20); // рассылка всем записавшимся — держим запас, остальное в outbox
   const s = await getSession(c, sid);
   if (!s || s.status !== "open") return { ok: false, msg: "Session not found or cancelled." };
   const next: Session = {
@@ -1677,11 +1851,10 @@ export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
     c.logEvent({ sid, kind: "edit", info: { changes: ch } });
     c.why = next.capacity !== s.capacity ? `spots ${s.capacity} → ${next.capacity}` : "session changed";
   }
-  await recomputeWeek(c, s.week);
-  if (next.week !== s.week) await recomputeWeek(c, next.week);
+  const after = await recomputeWeek(c, [s.week, next.week]);
 
   if (infoChanged) {
-    const people = (await c.db.prepare(`SELECT id, user_id FROM bookings WHERE session_id=? AND status='active'`).bind(sid).all<{ id: number; user_id: number }>()).results;
+    const people = after.get(sid)?.entries ?? [];
     const changes: string[] = [];
     if (timeChanged) changes.push(`Time: ${whenOf(c, s)} → ${whenOf(c, next)}`);
     if (next.level !== s.level) changes.push(`Level: ${s.level || "—"} → ${next.level || "—"}`);
@@ -1689,7 +1862,7 @@ export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
     if (next.location !== s.location) changes.push(`Place: ${s.location || "—"} → ${next.location || "—"}`);
     const diff = esc(changes.join("\n"));
     for (const p of people) {
-      await dm(c, p.user_id, `✏️ <b>Your session has changed</b>\n\n${card(c, next)}\n\n${diff}\n\nCan't make it now? Cancel or move your sign-up.`, await sessionKb(c, p.id));
+      await dm(c, p.uid, `✏️ <b>Your session has changed</b>\n\n${card(c, next)}\n\n${diff}\n\nCan't make it now? Cancel or move your sign-up.`, await sessionKb(c, p.bid));
     }
     await announce(c, `✏️ <b>${esc(whenOf(c, s))} has changed</b>\n${diff}`);
   }
@@ -1698,17 +1871,18 @@ export async function opEditSession(c: Ctx, sid: number, e: SessionEdit) {
 }
 
 export async function opCancelSession(c: Ctx, sid: number) {
-  c.dmReserve = Math.max(c.dmReserve, 38);
-  const s = await getSession(c, sid);
-  if (!s) return null;
-  const people = (await c.db.prepare(`SELECT user_id FROM bookings WHERE session_id=? AND status='active'`).bind(sid).all<{ user_id: number }>()).results;
+  c.dmReserve = Math.max(c.dmReserve, 20);
+  const l = (await loadLineups(c, "s.id=?", [sid])).sessions.get(sid);
+  if (!l) return null;
+  const s = l.session;
+  const people = l.entries;
   await c.db.batch([
     c.db.prepare(`UPDATE sessions SET status='cancelled' WHERE id=?`).bind(sid),
     c.db.prepare(`UPDATE bookings SET status='cancelled', updated_at=? WHERE session_id=? AND status='active'`).bind(Date.now(), sid),
   ]);
   c.logEvent({ sid, kind: "session_cancel", info: { people: people.length } });
   for (const p of people) {
-    await dm(c, p.user_id, `❌ <b>Session cancelled</b>\n\n${card(c, s)}\n\nYour weekly sign-up is free again. Pick another session in the club group or in the app.`, await appKb(c));
+    await dm(c, p.uid, `❌ <b>Session cancelled</b>\n\n${card(c, s)}\n\nYour weekly sign-up is free again. Pick another session in the club group or in the app.`, await appKb(c));
   }
   await announce(c, `❌ <b>${esc(whenOf(c, s))} is cancelled</b> (${esc(whatOf(s))}).\nEveryone signed up has been told, and their weekly sign-up is free again.`);
   await recomputeWeek(c, s.week);
@@ -1733,7 +1907,7 @@ export async function opRemove(c: Ctx, bid: number) {
 }
 
 export async function opSetKind(c: Ctx, uid: number, kind: "employee" | "family") {
-  await c.db.prepare(`UPDATE users SET kind=? WHERE id=?`).bind(kind, uid).run();
+  await patchUser(c, uid, { kind });
   c.why = "group changed";
   const weeks = (
     await c.db
@@ -1741,7 +1915,7 @@ export async function opSetKind(c: Ctx, uid: number, kind: "employee" | "family"
       .bind(uid, Date.now())
       .all<{ week: string }>()
   ).results;
-  for (const w of weeks) await recomputeWeek(c, w.week);
+  if (weeks.length) await recomputeWeek(c, weeks.map((w) => w.week));
   await refreshBoards(c);
 }
 
@@ -1773,7 +1947,11 @@ export async function opPublish(c: Ctx, chat: number, title: string, from = Date
   const link = String(chat).startsWith("-100") ? `https://t.me/c/${String(chat).slice(4)}/${sent.result.message_id}` : "";
   for (const o of stale) {
     await c.tg.edit(chat, o.message_id, `<i>This list is out of date.</i> ${link ? `<a href="${link}">See the new one</a>` : "See the new post below"}.`);
-    await c.db.prepare(`DELETE FROM boards WHERE id=?`).bind(o.id).run();
+  }
+  if (stale.length) {
+    // вместе с постами убираем их подписи из настроек, чтобы не копились
+    await c.db.prepare(`DELETE FROM boards WHERE id IN (${stale.map((o) => Number(o.id)).join(",")})`).run();
+    await c.db.prepare(`DELETE FROM settings WHERE key IN (${stale.map((o) => `'board_sig_${Number(o.id)}'`).join(",")})`).run();
   }
   const ins = await c.db
     .prepare(`INSERT INTO boards(chat_id,message_id,title,from_ms,to_ms) VALUES(?,?,?,?,?)`)
@@ -2073,7 +2251,7 @@ async function drainOutbox(c: Ctx) {
   }
   const sent: number[] = [];
   for (const m of rows as any[]) {
-    if (!c.room(26)) break; // остальное в cron — до ~24 запросов
+    if (!c.room(20)) break; // остальное в cron — до ~18 запросов
     if (m.dm_ok) await c.tg.send(m.user_id, m.text, m.kb ? JSON.parse(m.kb) : undefined, isQuiet(c) ? { disable_notification: true } : {});
     sent.push(m.id);
   }
@@ -2098,8 +2276,12 @@ export async function cron(c: Ctx) {
         .all<Session & { bid: number; uid: number; bstate: string }>()
     ).results;
     const due = candidates.filter((r) => remindAt(c, r.starts_at, hours) <= now).slice(0, c.cfg.remindBatch);
+    if (due.length) {
+      const ids = [...new Set(due.map((r) => Number(r.uid)))].join(",");
+      for (const u of (await c.db.prepare(`SELECT * FROM users WHERE id IN (${ids})`).all<User>()).results) c.users.set(u.id, u);
+    }
     for (const r of due) {
-      if (!c.room(36)) break; // остальное — в следующий запуск
+      if (!c.room(24)) break; // остальное — в следующий запуск
       await c.db.prepare(`UPDATE bookings SET reminded=1 WHERE id=?`).bind(r.bid).run();
       const when = localDate(r.starts_at, c.tz) === localDate(now, c.tz) ? "today" : "tomorrow";
       const where = `${esc(whatOf(r))}${r.location ? `, ${esc(r.location)}` : ""}`;
@@ -2118,19 +2300,20 @@ export async function cron(c: Ctx) {
   const people = (
     await c.db
       .prepare(
-        `SELECT DISTINCT b.user_id AS uid, u.synced_at FROM bookings b JOIN sessions s ON s.id=b.session_id JOIN users u ON u.id=b.user_id
+        `SELECT DISTINCT u.* FROM bookings b JOIN sessions s ON s.id=b.session_id JOIN users u ON u.id=b.user_id
          WHERE b.status='active' AND s.status='open' AND s.starts_at > ? AND (u.synced_at IS NULL OR u.synced_at < ?)
          ORDER BY u.synced_at IS NOT NULL, u.synced_at LIMIT ?`,
       )
       .bind(now, now - HOUR, c.cfg.syncBatch)
-      .all<{ uid: number }>()
+      .all<User>()
   ).results;
+  for (const p of people) c.users.set(p.id, p);
   // недели, где у кого-то поменялась группа или кто-то вышел из группы клуба, — пересчитать составы.
   // Если в прошлый запуск на пересчёт не хватило запросов, недели ждут в settings.pending_weeks.
   const pending = new Set<string>(JSON.parse((await getSetting(c, "pending_weeks")) || "[]"));
   for (const p of people) {
-    if (!c.room(36)) break; // запас на пересчёт и правку поста; остальных сверим в следующий запуск
-    const m = await syncMember(c, p.uid);
+    if (!c.room(24)) break; // запас на пересчёт и правку поста; остальных сверим в следующий запуск
+    const m = await syncMember(c, p.id, 0, true);
     if (!m.changed && m.member) continue;
     if (!m.member) {
       const gone = (
@@ -2139,23 +2322,24 @@ export async function cron(c: Ctx) {
             `UPDATE bookings SET status='cancelled', updated_at=?1 WHERE user_id=?2 AND status='active'
              AND session_id IN (SELECT id FROM sessions WHERE starts_at > ?1) RETURNING session_id`,
           )
-          .bind(now, p.uid)
+          .bind(now, p.id)
           .all<{ session_id: number }>()
       ).results;
-      for (const g of gone) c.logEvent({ sid: g.session_id, uid: p.uid, kind: "left" });
+      for (const g of gone) c.logEvent({ sid: g.session_id, uid: p.id, kind: "left" });
     } else c.why = "group changed";
     const weeks = (
       await c.db
         .prepare(`SELECT DISTINCT s.week FROM bookings b JOIN sessions s ON s.id=b.session_id WHERE b.user_id=? AND s.starts_at > ?`)
-        .bind(p.uid, now)
+        .bind(p.id, now)
         .all<{ week: string }>()
     ).results;
     for (const w of weeks) pending.add(w.week);
   }
+  await flushSynced(c);
   if (pending.size) {
     const done: string[] = [];
     for (const w of pending) {
-      if (!c.room(32)) break; // пересчёт недели — до ~25 запросов, плюс правка поста
+      if (!c.room(20)) break; // пересчёт недели — 3 запроса плюс сообщения, и ещё правка поста
       const before = c.used;
       await recomputeWeek(c, w);
       console.log(`cron: recompute ${w} took ${c.used - before} requests`);
@@ -2174,7 +2358,7 @@ export async function cron(c: Ctx) {
   }
 
   // подстраховка: если правка списков в группе не успела выполниться — делаем сейчас
-  if (c.room(8)) await flushBoards(c);
+  if (c.room(9)) await flushBoards(c);
 
   // сессии, начавшиеся за последние 20 минут, — убираем их кнопки из списка в группе
   const started = await c.db
@@ -2226,7 +2410,7 @@ export async function setupBot(c: Ctx, appUrl: string) {
       "Press Start, then pick a session in the club group or in the app. I'll tell you if your spot changes and remind you before each session.",
   });
   const short = await c.tg.call("setMyShortDescription", { short_description: `Sign-ups for ${c.cfg.club} sessions`.slice(0, 120) });
-  return { commands: cmds, menu, description: desc, short_description: short, app: appUrl, bot: await c.bot() };
+  return { commands: cmds, menu, description: desc, short_description: short, app: appUrl, bot: await c.bot(true) };
 }
 
 export default {

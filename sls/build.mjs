@@ -62,6 +62,7 @@ w("tgcloud/handlers/message.js", `${head}import { onUpdate } from '../lib/core.j
 w("tgcloud/handlers/callback_query.js", `${head}import { onUpdate } from '../lib/core.js';\nexport default async function (query, ctx) {\n  await onUpdate(ctx.update);\n}\n`);
 w("tgcloud/endpoints/api.js", `${head}import { onApi } from '../lib/core.js';\nexport default async function (input, ctx) {\n  return onApi(input, ctx.initData);\n}\n`);
 w("tgcloud/tasks/cron.js", `${head}import { onCron } from '../lib/core.js';\nexport default async function () {\n  await onCron();\n}\n`);
+w("tgcloud/tasks/board.js", `${head}import { onBoard } from '../lib/core.js';\nexport default async function () {\n  await onBoard();\n}\n`);
 w(
   "tgcloud/tasks/setup.js",
   `${head}import { onSetup } from '../lib/core.js';\n// npx tgcloud run tasks/setup '{ appUrl: "https://app<id>.tgcloud.ai/" }'\nexport default async function (input) {\n  const r = await onSetup(input.appUrl);\n  console.log(JSON.stringify(r));\n}\n`,

@@ -3,8 +3,8 @@
 // Сборка: node sls/build.mjs → проект tgcloud (см. sls/README.md).
 
 // @ts-ignore — модуль платформы, есть только в рантайме Telegram Serverless
-import { db as sdb, api, InputFile, BotApiError } from "sdk";
-import { Ctx, handleUpdate, cron, setupBot, type Env } from "../src/bot";
+import { db as sdb, api, tasks, InputFile, BotApiError } from "sdk";
+import { Ctx, handleUpdate, cron, setupBot, flushBoards, type Env } from "../src/bot";
 import { apiRoute } from "../src/api";
 import { TG } from "../src/tg";
 // @ts-ignore — создаётся сборкой из приватного конфига (в репозиторий не попадает)
@@ -111,11 +111,19 @@ function context() {
     BOT_TOKEN: "",
     WEBHOOK_SECRET: "serverless",
     PHOTOS: "0", // фото участников нужно скачивать по токену бота — здесь его нет, в приложении будут инициалы
-    BOARD_EDIT_GAP_SECONDS: "0", // таймеров нет: пост правим сразу, без паузы
     SUBREQUEST_LIMIT: (VARS as any).SUBREQUEST_LIMIT || "1000",
   } as unknown as Env;
   const c = new Ctx(env, exec as any);
   c.tg = new SlsTG();
+  // таймеров нет: правку поста делает фоновая задача board — ответ участнику её не ждёт, а записи, пришедшие
+  // во время паузы BOARD_EDIT_GAP_SECONDS, попадают в одну правку. Не поставилась — пост поправит cron.
+  c.boardTask = async (sec) => {
+    try {
+      await tasks.enqueue("board", {}, sec > 0 ? { delay: sec } : undefined);
+    } catch (e: any) {
+      console.log("board task error", e?.description || e);
+    }
+  };
   // таймеров нет и waitUntil тоже: дожидаемся отложенной работы до конца вызова
   const drain = async () => {
     for (let i = 0; i < 10 && pending.length; i++) await Promise.allSettled(pending.splice(0));
@@ -142,6 +150,12 @@ export async function onCron() {
   await cron(c);
   await drain();
   console.log(`cron: ${c.used} requests`);
+}
+
+export async function onBoard() {
+  const { c, drain } = context();
+  await flushBoards(c);
+  await drain();
 }
 
 export async function onSetup(appUrl: string) {
