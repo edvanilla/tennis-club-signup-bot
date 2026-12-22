@@ -7,6 +7,11 @@ on:
   push:
     branches: [sls]
   workflow_dispatch:
+    inputs:
+      run:
+        description: "Diagnostics: arguments for `npx tgcloud run` (e.g. endpoints/api '{route:\"state\"}' --ctx '{...}'); empty = normal deploy"
+        required: false
+        default: ""
 concurrency: serverless
 jobs:
   deploy:
@@ -38,3 +43,10 @@ jobs:
           URL=$(cat app-url.txt)
           if [ -z "$URL" ]; then echo "No Mini App URL in the push output, skipping setup"; exit 0; fi
           npx tgcloud run tasks/setup "{ appUrl: \"$URL\" }"
+      - name: Diagnostics run
+        if: ${{ inputs.run != '' }}
+        working-directory: ../tennis-sls
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+          RUN_ARGS: ${{ inputs.run }}
+        run: eval "npx tgcloud run $RUN_ARGS"
