@@ -1,0 +1,40 @@
+# Эксперимент: выкладка копии бота на Telegram Serverless.
+# Запускается пушем в ветку `sls` (или вручную в Actions). Нужны секреты репозитория:
+#   TGCLOUD_TOKEN   — CLI-токен из BotFather: бот → Serverless → CLI Access (вида app<id>:<secret>)
+#   SLS_ADMIN_IDS   — Telegram id админов через запятую (необязательно)
+name: serverless
+on:
+  push:
+    branches: [sls]
+  workflow_dispatch:
+concurrency: serverless
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Build the tgcloud project
+        env:
+          SLS_ADMIN_IDS: ${{ secrets.SLS_ADMIN_IDS }}
+        run: node sls/build.mjs ../tennis-sls wrangler.example.toml "{\"ADMIN_IDS\":\"${SLS_ADMIN_IDS}\"}"
+      - name: Push to Telegram Serverless
+        working-directory: ../tennis-sls
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+        run: |
+          npm install --no-audit --no-fund
+          npx tgcloud push 2>&1 | tee push.log
+          grep -o 'https://app[0-9]*\.tgcloud\.ai/' push.log | head -1 > app-url.txt || true
+          echo "Mini App: $(cat app-url.txt)"
+      - name: Set up the bot (tables, menu button, commands)
+        working-directory: ../tennis-sls
+        env:
+          TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+        run: |
+          URL=$(cat app-url.txt)
+          if [ -z "$URL" ]; then echo "No Mini App URL in the push output, skipping setup"; exit 0; fi
+          npx tgcloud run tasks/setup "{ appUrl: \"$URL\" }"
