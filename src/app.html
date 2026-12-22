@@ -211,7 +211,16 @@
     toastTimer = setTimeout(() => el.classList.remove("show"), 3600);
   }
 
+  // На Telegram Serverless вызовы идут через эндпоинт «api»: initData проверяет платформа
+  const SLS = !!(tg && tg.Serverless && location.hostname.endsWith(".tgcloud.ai"));
   async function api(path, body) {
+    if (SLS) {
+      const r = await new Promise((ok, fail) =>
+        tg.Serverless.call("api", { route: path, body: body || {} }, (err, res) => (err ? fail(new Error(err.message || "error")) : ok(res))),
+      );
+      if (r.status === 401) throw new Error("auth");
+      return r.data;
+    }
     const r = await fetch("/api/" + path, {
       method: body ? "POST" : "GET",
       headers: { "x-init-data": initData, "content-type": "application/json" },
@@ -293,7 +302,7 @@
   const initials = (n) => String(n || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
   const av = (p, cls = "") =>
     `<span class="av ${cls}" style="background:${COLORS[Math.abs(p.uid ?? p.id ?? 0) % COLORS.length]}">${esc(initials(p.name))}` +
-    `<img src="${esc(p.photo)}" alt="" loading="lazy" onerror="this.remove()"></span>`;
+    (p.photo ? `<img src="${esc(p.photo)}" alt="" loading="lazy" onerror="this.remove()">` : "") + `</span>`;
 
   // ───────── недели ─────────
   const weekStart = (w) => new Date(w + "T12:00:00Z");

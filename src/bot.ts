@@ -16,6 +16,7 @@ import { fmt, fmtShort, fmtButton, fmtParts, weekKey, parseLocal, dayStart, week
 export interface Env {
   DB: D1Database;
   BOT_TOKEN: string;
+  PHOTOS?: string;
   WEBHOOK_SECRET: string;
   TIMEZONE?: string;
   DEFAULT_CAPACITY?: string;
@@ -197,6 +198,10 @@ export function readConfig(env: Env) {
 }
 
 export type Ev = { sid: number; uid?: number | null; kind: string; by?: number | null; info?: Record<string, unknown>; at?: number };
+/** Пауза. В средах без таймеров (Telegram Serverless) — сразу: отложенное доделает cron. */
+export const sleep = (ms: number) =>
+  typeof setTimeout === "function" ? new Promise<void>((r) => setTimeout(r, ms)) : Promise.resolve();
+
 export const EVENTS_SQL = `CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, user_id INTEGER, kind TEXT NOT NULL,
   by_id INTEGER, info TEXT, at INTEGER NOT NULL)`;
@@ -288,7 +293,7 @@ export class Ctx {
       let n = -1;
       while (n !== this.outbox.length) {
         n = this.outbox.length;
-        await new Promise((r) => setTimeout(r, 100));
+        await sleep(100);
       }
       const rows = this.outbox.splice(0);
       const ins = (db: D1Database) =>
@@ -322,7 +327,7 @@ export class Ctx {
   logEvent(e: Ev) {
     this.events.push(e);
     if (this.evFlush) return;
-    this.evFlush = new Promise<void>((r) => setTimeout(r, 100)).then(() => this.flushEvents());
+    this.evFlush = sleep(100).then(() => this.flushEvents());
     this.exec?.waitUntil(this.evFlush);
   }
   async flushEvents() {
@@ -944,6 +949,15 @@ export async function boardContent(
 
 
 async function sha(t: string) {
+  if (!(globalThis as any).crypto?.subtle) {
+    // без WebCrypto: FNV-1a, для подписи «пост не изменился» этого достаточно
+    let h = 0x811c9dc5, g = 0x01000193;
+    for (let i = 0; i < t.length; i++) {
+      h = Math.imul(h ^ t.charCodeAt(i), 16777619) >>> 0;
+      g = Math.imul(g ^ t.charCodeAt(i), 2246822519) >>> 0;
+    }
+    return h.toString(16).padStart(8, "0") + g.toString(16).padStart(8, "0");
+  }
   const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t));
   return [...new Uint8Array(d).slice(0, 8)].map((x) => x.toString(16).padStart(2, "0")).join("");
 }
@@ -984,7 +998,7 @@ export async function refreshBoards(c: Ctx) {
   const last = Number((await getSetting(c, "boards_edit_at")) || 0);
   if (now - last >= c.cfg.editGap) return c.defer(() => flushBoards(c));
   c.defer(async () => {
-    await new Promise((r) => setTimeout(r, Math.max(0, last + c.cfg.editGap - now) + 300));
+    await sleep(Math.max(0, last + c.cfg.editGap - now) + 300);
     await flushBoards(c);
   });
 }
@@ -1010,7 +1024,7 @@ export async function flushBoards(c: Ctx) {
     await setSetting(c, "boards_edit_at", String(at - c.cfg.editGap));
     await setSetting(c, "boards_dirty_at", String(at));
     c.defer(async () => {
-      await new Promise((r) => setTimeout(r, Math.min(retry + 500, 25000)));
+      await sleep(Math.min(retry + 500, 25000));
       await flushBoards(c);
     });
   }
@@ -2066,7 +2080,7 @@ async function drainOutbox(c: Ctx) {
   if (sent.length) await c.db.prepare(`DELETE FROM outbox WHERE id IN (${sent.join(",")})`).run();
 }
 
-async function cron(c: Ctx) {
+export async function cron(c: Ctx) {
   const now = Date.now();
   await drainOutbox(c);
   const hours = Number(c.env.REMIND_HOURS ?? 3) || 0;
@@ -2172,6 +2186,49 @@ async function cron(c: Ctx) {
 
 // ───────────────────────── entry ─────────────────────────
 
+
+/** Обработать одно обновление Telegram (вебхук Worker'а или обработчик Telegram Serverless) */
+export async function handleUpdate(c: Ctx, update: any) {
+  c.dmReserve = 12;
+  try {
+    if (update.callback_query) {
+      const cb = update.callback_query;
+      const data: string = cb.data || "";
+      if (data.startsWith("b:")) await onGroupTap(c, cb, Number(data.slice(2)));
+      else if (/^o[a-z]*(:|$)/.test(data) && cb.message?.chat?.type !== "private") await onOverlayAction(c, cb, data);
+      else if (/^g[a-z]*(:|$)/.test(data) && cb.message?.chat?.type !== "private") await onGroupAction(c, cb, data);
+      else if (cb.message?.chat?.type === "private") await onPrivateCallback(c, cb, data);
+      else await c.tg.answer(cb.id);
+    } else if (update.message) {
+      await onMessage(c, update.message);
+    }
+  } catch (e: any) {
+    console.log("update error", e?.stack || e);
+  }
+}
+
+/** Разовая настройка: таблицы базы, адрес мини-аппа, кнопка меню, команды и описание бота (вебхук — отдельно) */
+export async function setupBot(c: Ctx, appUrl: string) {
+  // таблицы базы (если их ещё нет) — отдельный db:init не нужен
+  const stmts = String(SCHEMA).replace(/--[^\n]*/g, "").split(";").map((x) => x.trim()).filter(Boolean);
+  await c.db.batch(stmts.map((x) => c.db.prepare(x)));
+  await setSetting(c, "app_url", appUrl);
+  const menu = await c.tg.call("setChatMenuButton", { menu_button: { type: "web_app", text: "Open app", web_app: { url: appUrl } } });
+  const cmds = await c.tg.call("setMyCommands", {
+    commands: [
+      { command: "my", description: "Your sessions: cancel or move" },
+      { command: "help", description: "How it works" },
+    ],
+  });
+  const desc = await c.tg.call("setMyDescription", {
+    description:
+      `Sign-ups for ${c.cfg.club} training sessions.\n\n` +
+      "Press Start, then pick a session in the club group or in the app. I'll tell you if your spot changes and remind you before each session.",
+  });
+  const short = await c.tg.call("setMyShortDescription", { short_description: `Sign-ups for ${c.cfg.club} sessions`.slice(0, 120) });
+  return { commands: cmds, menu, description: desc, short_description: short, app: appUrl, bot: await c.bot() };
+}
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
@@ -2182,53 +2239,20 @@ export default {
         return new Response("forbidden", { status: 403 });
       }
       const update: any = await req.json();
-      c.dmReserve = 12;
-      try {
-        if (update.callback_query) {
-          const cb = update.callback_query;
-          const data: string = cb.data || "";
-          if (data.startsWith("b:")) await onGroupTap(c, cb, Number(data.slice(2)));
-          else if (/^o[a-z]*(:|$)/.test(data) && cb.message?.chat?.type !== "private") await onOverlayAction(c, cb, data);
-          else if (/^g[a-z]*(:|$)/.test(data) && cb.message?.chat?.type !== "private") await onGroupAction(c, cb, data);
-          else if (cb.message?.chat?.type === "private") await onPrivateCallback(c, cb, data);
-          else await c.tg.answer(cb.id);
-        } else if (update.message) {
-          await onMessage(c, update.message);
-        }
-      } catch (e: any) {
-        console.log("update error", e?.stack || e);
-      }
+      await handleUpdate(c, update);
       return new Response("ok");
     }
 
     // Разовая настройка вебхука: открыть https://<worker>/setup?secret=<WEBHOOK_SECRET>
     if (url.pathname === "/setup") {
       if (url.searchParams.get("secret") !== env.WEBHOOK_SECRET) return new Response("forbidden", { status: 403 });
-      // таблицы базы (если их ещё нет) — отдельный db:init не нужен
-      const stmts = String(SCHEMA).replace(/--[^\n]*/g, "").split(";").map((x) => x.trim()).filter(Boolean);
-      await c.db.batch(stmts.map((x) => c.db.prepare(x)));
       const hook = await c.tg.call("setWebhook", {
         url: `${url.origin}/webhook`,
         secret_token: env.WEBHOOK_SECRET,
         allowed_updates: ["message", "callback_query"],
         drop_pending_updates: true,
       });
-      const appUrl = `${url.origin}${APP_PATH}`;
-      await setSetting(c, "app_url", appUrl);
-      const menu = await c.tg.call("setChatMenuButton", { menu_button: { type: "web_app", text: "Open app", web_app: { url: appUrl } } });
-      const cmds = await c.tg.call("setMyCommands", {
-        commands: [
-          { command: "my", description: "Your sessions: cancel or move" },
-          { command: "help", description: "How it works" },
-        ],
-      });
-      const desc = await c.tg.call("setMyDescription", {
-        description:
-          `Sign-ups for ${c.cfg.club} training sessions.\n\n` +
-          "Press Start, then pick a session in the club group or in the app. I'll tell you if your spot changes and remind you before each session.",
-      });
-      const short = await c.tg.call("setMyShortDescription", { short_description: `Sign-ups for ${c.cfg.club} sessions`.slice(0, 120) });
-      return Response.json({ webhook: hook, commands: cmds, menu, description: desc, short_description: short, app: appUrl, bot: await c.bot() });
+      return Response.json({ webhook: hook, ...(await setupBot(c, `${url.origin}${APP_PATH}`)) });
     }
 
     if (url.pathname === APP_PATH || url.pathname.startsWith("/api/")) return handleApi(c, req, url);

@@ -125,6 +125,7 @@ async function buildState(c: Ctx, uid: number, member: boolean) {
 
   const tokens = new Map<number, string>(); // один человек встречается во многих сессиях — считаем подпись один раз
   const photo = async (id: number) => {
+    if (c.env.PHOTOS === "0") return ""; // без аватарок (нет токена бота для скачивания фото) — в приложении будут инициалы
     if (!tokens.has(id)) tokens.set(id, await photoToken(c, id));
     return `/api/photo?u=${id}&t=${tokens.get(id)}`;
   };
@@ -270,12 +271,21 @@ export async function handleApi(c: Ctx, req: Request, url: URL): Promise<Respons
 
   const tgUser = await verifyInitData(req.headers.get("x-init-data") || "", c.env.BOT_TOKEN, c.cfg.authMaxAge);
   if (!tgUser) return json({ error: "unauthorized" }, 401);
+  const body: any = req.method === "POST" ? await req.json().catch(() => ({})) : {};
+  const r = await apiRoute(c, tgUser, url.pathname.slice("/api/".length), body);
+  return json(r.data, r.status);
+}
+
+/**
+ * Запросы мини-аппа после проверки initData: Worker проверяет подпись сам (handleApi),
+ * Telegram Serverless — платформа, до вызова эндпоинта.
+ */
+export async function apiRoute(c: Ctx, tgUser: any, route: string, body: any): Promise<{ status: number; data: any }> {
+  const json = (data: unknown, status = 200) => ({ status, data });
   const uid = tgUser.id;
   c.dmReserve = 22; // после действия ещё строим экран мини-аппа
   await upsertUser(c, tgUser, !!tgUser.allows_write_to_pm);
 
-  const body: any = req.method === "POST" ? await req.json().catch(() => ({})) : {};
-  const route = url.pathname.slice("/api/".length);
   const isAdmin = c.isAdmin(uid);
   const { member } = await syncMember(c, uid, SYNC_FRESH);
   const reply = async (ok: boolean, msg: string, extra: Record<string, unknown> = {}) => {
